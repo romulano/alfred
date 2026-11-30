@@ -7,7 +7,7 @@
 #   ./iniciar.sh status     está no ar? qual modelo? quanto já gastou?
 #   ./iniciar.sh exportar [arquivo.json]   o histórico inteiro em JSON (sem arquivo: na tela)
 #
-# A configuração (modelo, esforço, endereços, token) fica em alfred.conf.
+# A configuração (modelo, esforço, endereços, token, chaves de API) fica em alfred.conf.
 # Argumentos extras vão direto para o alfred.py: ./iniciar.sh -m opus -e high
 set -euo pipefail
 
@@ -20,6 +20,8 @@ if [[ ! -f "$conf" ]]; then
   cp "$aqui/alfred.conf.exemplo" "$conf"
   echo "criei $conf — edite para trocar o modelo"
 fi
+# O alfred.conf guarda token e chaves de API: só o dono lê
+chmod 600 "$conf"
 
 # Lê o alfred.conf sem sobrescrever o que já veio do ambiente
 while IFS='=' read -r chave valor; do

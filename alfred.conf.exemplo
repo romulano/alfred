@@ -5,7 +5,8 @@
 # Modelo padrão: opus, sonnet, haiku ou um nome completo (claude-opus-5-5,
 # claude-sonnet-5-5, claude-haiku-5-5, claude-fable-5-1) vão ao Claude Code;
 # um modelo do Codex (GPT-6.2-Sol, GPT-6.2-Astra, GPT-6.1-Terra, GPT-6-Luna…,
-# em qualquer caixa, ou codex:<slug>) vai ao Codex.
+# em qualquer caixa, ou codex:<slug>) vai ao Codex; ollama:<nome> vai ao Ollama;
+# openrouter:<nome> vai ao OpenRouter, com a chave configurada mais abaixo.
 # Vazio = o padrão do CLI. Um cliente pode pedir outro modelo no campo "model".
 ALFRED_MODELO=sonnet
 
@@ -48,6 +49,27 @@ ALFRED_JOB_TETO=1800
 # Ollama: o modelo "ollama:<nome>" (ex.: ollama:qwen3-coder:30b) vai direto à
 # API dele, sem abrir processo. Vazio = http://127.0.0.1:11434.
 ALFRED_OLLAMA=
+
+# Chaves de API (opcionais): para usar a API do provedor em vez do login de um
+# CLI. Para Claude e GPT o modelo é o mesmo, e o pedido escolhe com o campo "api":
+#   {"model": "claude-opus-5-5"}               Claude Code (CLI) — o padrão
+#   {"model": "claude-opus-5-5", "api": true}  API da Anthropic, com a chave
+#   {"model": "GPT-6.2-Sol", "api": true}      API da OpenAI, com a chave
+# O OpenRouter só existe por chave: basta o modelo openrouter:<nome>.
+# A chave fica só aqui (este arquivo é 0600 e está fora do git): não há flag
+# para ela, e o alfred a tira do ambiente antes de abrir qualquer processo.
+ALFRED_ANTHROPIC_KEY=
+ALFRED_OPENAI_KEY=
+ALFRED_OPENROUTER_KEY=
+# 1 = Claude e GPT vão pela API quando o pedido não traz "api" (padrão: 0, o CLI).
+ALFRED_API=0
+# Endereço de cada API (vazio = o oficial). Só mude para um proxy seu.
+ALFRED_ANTHROPIC_URL=
+ALFRED_OPENAI_URL=
+ALFRED_OPENROUTER_URL=
+# Teto de tokens da resposta na API da Anthropic, quando o pedido não traz
+# max_tokens (vazio = 16000).
+ALFRED_MAX_TOKENS=
 
 # Histórico: toda pergunta e resposta fica num SQLite só seu (permissão 600).
 # Vazio = ~/.local/share/alfred/alfred.db. ALFRED_HISTORICO=0 desliga.
