@@ -62,7 +62,7 @@ import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.2"
+VERSAO = "1.3"
 
 # O corpo de uma requisição do analista é grande — o contexto do mundo somado
 # aos achados chega a dezenas de KB — mas não é ilimitado: o `max_prompt_chars`
@@ -149,6 +149,70 @@ def modelo_ollama(modelo):
         return ""
     nome = bruto[len(PREFIXO_OLLAMA):].strip()
     return nome if RE_MODELO_OLLAMA.match(nome) else ""
+
+
+# Provedores por CHAVE DE API: em vez do login de um CLI, a chamada vai direto à
+# API HTTP do provedor, com a chave que o operador pôs no alfred.conf.
+#
+# Para Claude e GPT o MODELO é o mesmo nos dois caminhos, e quem escolhe é o
+# campo `api` do pedido: ausente ou false (o padrão) = o CLI, com o login dele;
+# `"api": true` = a API, com a chave. O OpenRouter só existe por chave, então
+# basta o prefixo `openrouter:`.
+#
+# A chave só entra pelo ambiente (o alfred.conf, que o iniciar.sh carrega):
+# nunca por flag, porque argv é público na máquina inteira (`ps`), e nunca pelo
+# pedido HTTP. O endereço também é só do operador: o pedido não escolhe o host
+# para onde a chave viaja.
+PROVEDORES_API = {
+    "anthropic": {"nome": "Anthropic", "prefixos": (),
+                  "env": "ALFRED_ANTHROPIC_KEY", "url": "https://api.anthropic.com"},
+    "openai": {"nome": "OpenAI", "prefixos": (),
+               "env": "ALFRED_OPENAI_KEY", "url": "https://api.openai.com/v1"},
+    "openrouter": {"nome": "OpenRouter", "prefixos": ("openrouter:",),
+                   "env": "ALFRED_OPENROUTER_KEY", "url": "https://openrouter.ai/api/v1"},
+}
+# A versão da API da Anthropic que este arquivo fala (cabeçalho anthropic-version)
+VERSAO_API_ANTHROPIC = "2026-10-21"
+# Os apelidos do Claude Code não existem na API: com `api: true` viram o nome
+# completo do modelo atual de cada família. Para fixar uma versão, mande o nome
+# inteiro (claude-opus-5-5), que vale igual nos dois caminhos.
+APELIDOS_ANTHROPIC = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5",
+                      "haiku": "claude-haiku-5-5", "fable": "claude-fable-5-2"}
+
+
+def modelo_api(modelo):
+    """(provedor, nome) se `modelo` pedir, pelo prefixo, um provedor que só
+    existe por chave de API ("openrouter:meta/llama-4" → ("openrouter",
+    "meta/llama-4")); ("", "") se não for daqui; (provedor, "") se o prefixo é
+    daqui mas o nome é inválido."""
+    bruto = (modelo or "").strip()
+    for provedor, p in PROVEDORES_API.items():
+        for prefixo in p["prefixos"]:
+            if bruto.lower().startswith(prefixo):
+                nome = bruto[len(prefixo):].strip()
+                return provedor, (nome if RE_MODELO_OLLAMA.match(nome) else "")
+    return "", ""
+
+
+def modelo_pela_api(modelo):
+    """(provedor, nome) de um modelo de Claude ou GPT pedido com `api: true`:
+    o que iria ao Codex vai à API da OpenAI ("GPT-6.2-Sol" → ("openai",
+    "gpt-6.2-sol")), o resto à da Anthropic ("sonnet" → ("anthropic",
+    "claude-sonnet-5-5")). Nome vazio ou inválido devolve (provedor, "")."""
+    slug = modelo_codex(modelo)
+    if slug:
+        return "openai", slug
+    nome = (modelo or "").strip()
+    nome = APELIDOS_ANTHROPIC.get(nome.lower(), nome)
+    return "anthropic", (nome if RE_MODELO_OLLAMA.match(nome) else "")
+
+
+def chaves_do_ambiente():
+    """As chaves de API configuradas, TIRADAS do ambiente: o `claude`, o
+    `codex` e o ffmpeg que sobem daqui herdariam o ambiente inteiro, e nenhum
+    deles tem por que conhecer a chave de outro provedor."""
+    return {provedor: (os.environ.pop(p["env"], "") or "").strip()
+            for provedor, p in PROVEDORES_API.items()}
 
 
 def codex_padrao():
@@ -882,7 +946,8 @@ class Ponte:
         return blocos, info
 
     def chamar(self, sistema, prompt, *, modelo="", permissao="", turnos=0,
-               negadas=None, ferramentas="", timeout=0, esforco="", vivo=None, blocos=None, progresso=None):
+               negadas=None, ferramentas="", timeout=0, esforco="", vivo=None, blocos=None, progresso=None,
+               max_tokens=0, api=None):
         cfg = self.cfg
         permissao = permissao or cfg.permissao
         turnos = turnos or cfg.turnos
@@ -892,19 +957,33 @@ class Ponte:
         timeout = min(timeout or cfg.timeout, max(cfg.timeout_max, cfg.job_teto))
         if modelo.strip().lower() in MODELOS_GENERICOS:
             modelo = cfg.modelo
-        # ollama:… vai ao Ollama; GPT-… vai para o Codex; o resto fica no Claude Code
-        ollama = modelo_ollama(modelo)
-        if modelo.strip().lower().startswith(PREFIXO_OLLAMA) and not ollama:
+        # openrouter:… vai ao OpenRouter e ollama:… ao Ollama. Claude e GPT têm
+        # dois caminhos: o CLI (o padrão) ou, com `api: true`, a API do provedor
+        # com a chave do operador.
+        pela_api = getattr(cfg, "api", False) if api is None else bool(api)
+        api, modelo_da_api = modelo_api(modelo)
+        if not api and pela_api and not modelo.strip().lower().startswith(PREFIXO_OLLAMA):
+            api, modelo_da_api = modelo_pela_api(modelo)
+        if api and not modelo_da_api:
+            r = Resultado()
+            r.erro = (f"nome de modelo inválido para a API da {PROVEDORES_API[api]['nome']}: {modelo!r}"
+                      if modelo.strip() else
+                      "com api: true é preciso dizer o modelo (no campo model ou no ALFRED_MODELO)")
+            return r
+        ollama = "" if api else modelo_ollama(modelo)
+        if not api and modelo.strip().lower().startswith(PREFIXO_OLLAMA) and not ollama:
             r = Resultado()
             r.erro = f"nome de modelo do Ollama inválido: {modelo!r}"
             return r
-        codex = "" if ollama else modelo_codex(modelo)
-        if ollama:
+        codex = "" if api or ollama else modelo_codex(modelo)
+        if api:
+            modelo = modelo_da_api
+        elif ollama:
             modelo = ollama
         elif codex:
             modelo = codex
         esforco = (esforco or cfg.esforco or "").strip()
-        validos = ESFORCOS_CODEX if codex else ESFORCOS
+        validos = ESFORCOS_CODEX if codex or api in ("openai", "openrouter") else ESFORCOS
         # O Ollama não tem nível de esforço: o do servidor (ou do pedido) é ignorado
         if esforco and not ollama and esforco not in validos:
             r = Resultado()
@@ -913,7 +992,7 @@ class Ponte:
 
         r = Resultado()
         r.modelo = modelo or "(padrão do CLI)"
-        r.provedor = "ollama" if ollama else ("codex" if codex else "claude")
+        r.provedor = api or ("ollama" if ollama else ("codex" if codex else "claude"))
         r.esforco = "" if ollama else esforco
 
         # `timeout` é o prazo da CHAMADA INTEIRA, fila inclusive. Gastá-lo duas
@@ -942,6 +1021,10 @@ class Ponte:
         sistema_arq = ""
         imagens = []
         try:
+            if api:
+                self.chamar_api(r, api, modelo, sistema, prompt, blocos, esforco, max_tokens, restante, vivo)
+                r.dur_ms = int((time.time() - t0) * 1000)
+                return r
             if ollama:
                 self.chamar_ollama(r, modelo, sistema, prompt, blocos, restante, vivo)
                 r.dur_ms = int((time.time() - t0) * 1000)
@@ -1049,15 +1132,46 @@ class Ponte:
         msgs.append(usuario)
         corpo = json.dumps({"model": modelo, "messages": msgs, "stream": False}).encode()
 
+        codigo, bruto, morto, e = self.http_vigiado(
+            lambda: self._ollama("POST", "/api/chat", corpo, timeout=timeout), timeout, vivo)
+        if morto:
+            r.erro = morto
+            return
+        if e is not None:
+            r.erro = (f"o Ollama não responde em {self.cfg.ollama} — ele está rodando? (ollama serve)"
+                      if isinstance(e, (ConnectionRefusedError, socket.gaierror)) else
+                      f"Ollama: {type(e).__name__}: {e}")
+            return
+        try:
+            doc = json.loads(bruto or b"{}")
+        except ValueError:
+            doc = {}
+        if codigo != 200:
+            r.erro = f"Ollama ({codigo}): {doc.get('error') or 'resposta sem explicação'}"
+            return
+        r.tokens_in = int(doc.get("prompt_eval_count") or 0)
+        r.tokens_out = int(doc.get("eval_count") or 0)
+        r.turnos = 1
+        texto = (doc.get("message") or {}).get("content")
+        if not isinstance(texto, str) or not texto.strip():
+            r.erro = "o Ollama respondeu sem texto nenhum"
+            return
+        r.ok, r.texto = True, texto
+
+    @staticmethod
+    def http_vigiado(abrir, timeout, vivo):
+        """Espera a resposta de um pedido HTTP sem passar do prazo e sem deixar
+        de olhar para o cliente. `abrir()` devolve a conexão com o pedido já
+        enviado. → (código, corpo, motivo_da_morte, exceção)."""
         caixa, conns = {}, []
 
         def pedir():
             try:
-                conn = self._ollama("POST", "/api/chat", corpo, timeout=timeout)
+                conn = abrir()
                 conns.append(conn)
                 resp = conn.getresponse()
                 caixa["codigo"], caixa["corpo"] = resp.status, resp.read()
-            except Exception as e:  # noqa: BLE001 — vira erro legível abaixo
+            except Exception as e:  # noqa: BLE001 — quem chamou traduz em erro legível
                 caixa["erro"] = e
 
         th = threading.Thread(target=pedir, daemon=True)
@@ -1079,29 +1193,136 @@ class Ponte:
                         c.close()
                     except OSError:
                         pass
-                r.erro = morto
-                return
+                return None, b"", morto, None
         for c in conns:
             c.close()
-        if "erro" in caixa:
-            e = caixa["erro"]
-            r.erro = (f"o Ollama não responde em {self.cfg.ollama} — ele está rodando? (ollama serve)"
-                      if isinstance(e, (ConnectionRefusedError, socket.gaierror)) else
-                      f"Ollama: {type(e).__name__}: {e}")
+        return caixa.get("codigo"), caixa.get("corpo") or b"", "", caixa.get("erro")
+
+    # ------------------------------------------------- provedores por chave
+
+    @staticmethod
+    def _conexao_api(url, corpo, cabecalhos, timeout):
+        """Conexão com o POST já enviado. HTTPS confere o certificado (o
+        contexto padrão do Python): a chave não vai para quem não provar que é
+        o provedor."""
+        u = urllib.parse.urlsplit(url)
+        https = u.scheme == "https"
+        classe = http.client.HTTPSConnection if https else http.client.HTTPConnection
+        conn = classe(u.hostname or "127.0.0.1", u.port or (443 if https else 80), timeout=timeout)
+        conn.request("POST", (u.path or "/") + (f"?{u.query}" if u.query else ""), body=corpo,
+                     headers={"Content-Type": "application/json", **cabecalhos})
+        return conn
+
+    def chamar_api(self, r, api, modelo, sistema, prompt, blocos, esforco, max_tokens, timeout, vivo):
+        """Uma pergunta à API HTTP do provedor, com a chave do operador. O
+        mesmo contrato dos outros caminhos: prazo, e o cliente sumir fecha a
+        conexão. Sem ferramenta nenhuma: o modelo só gera texto."""
+        p = PROVEDORES_API[api]
+        nome = p["nome"]
+        chave = (getattr(self.cfg, "chaves", None) or {}).get(api) or ""
+        if not chave:
+            r.erro = (f"falta a chave de API da {nome}: configure {p['env']} no alfred.conf "
+                      "(ou no ambiente) e reinicie o alfred")
+            return
+        base = (getattr(self.cfg, f"{api}_url", "") or p["url"]).rstrip("/")
+        if api == "anthropic":
+            # Os blocos de mídia já nascem no formato da Anthropic
+            corpo = {"model": modelo, "max_tokens": max_tokens or self.cfg.max_tokens,
+                     "messages": [{"role": "user", "content": blocos or prompt}]}
+            if sistema.strip():
+                corpo["system"] = sistema
+            if esforco:
+                corpo["output_config"] = {"effort": esforco}
+            url = base + "/v1/messages"
+            cabecalhos = {"x-api-key": chave, "anthropic-version": VERSAO_API_ANTHROPIC}
+        else:
+            conteudo = prompt
+            if blocos:
+                conteudo = [
+                    {"type": "text", "text": b["text"]} if b.get("type") == "text" else
+                    {"type": "image_url", "image_url": {
+                        "url": f"data:{b['source']['media_type']};base64,{b['source']['data']}"}}
+                    for b in blocos if b.get("type") in ("text", "image")]
+            msgs = [{"role": "system", "content": sistema}] if sistema.strip() else []
+            msgs.append({"role": "user", "content": conteudo})
+            corpo = {"model": modelo, "messages": msgs}
+            if max_tokens:
+                corpo["max_completion_tokens" if api == "openai" else "max_tokens"] = max_tokens
+            if esforco:
+                # `max` e `ultra` são nomes daqui; nessas APIs o topo é `xhigh`
+                nivel = "xhigh" if esforco in ("max", "ultra") else esforco
+                if api == "openai":
+                    corpo["reasoning_effort"] = nivel
+                else:
+                    corpo["reasoning"] = {"effort": nivel}
+            url = base + "/chat/completions"
+            cabecalhos = {"Authorization": "Bearer " + chave}
+
+        dados = json.dumps(corpo).encode()
+        codigo, bruto, morto, e = self.http_vigiado(
+            lambda: self._conexao_api(url, dados, cabecalhos, timeout), timeout, vivo)
+        if morto:
+            r.erro = morto
+            return
+
+        def limpo(texto):
+            # Mensagem de erro de API às vezes devolve o que recebeu: a chave
+            # não pode ir parar no log, na resposta nem no histórico
+            return str(texto).replace(chave, "***")
+
+        if e is not None:
+            r.erro = limpo(f"{nome}: não consegui falar com {base} ({type(e).__name__}: {e})")
             return
         try:
-            doc = json.loads(caixa.get("corpo") or b"{}")
+            doc = json.loads(bruto or b"{}")
         except ValueError:
             doc = {}
-        if caixa.get("codigo") != 200:
-            r.erro = f"Ollama ({caixa.get('codigo')}): {doc.get('error') or 'resposta sem explicação'}"
+        if not isinstance(doc, dict):
+            doc = {}
+        falha = doc.get("error")
+        if codigo != 200 or falha:
+            tipo, msg = "", falha
+            if isinstance(falha, dict):
+                tipo, msg = str(falha.get("type") or falha.get("code") or ""), falha.get("message")
+            msg = msg or primeiras_linhas(bruto.decode("utf-8", "replace"), 2) or "resposta sem explicação"
+            r.erro = limpo(f"{nome} ({codigo}{' ' + tipo if tipo else ''}): {msg}")
             return
-        r.tokens_in = int(doc.get("prompt_eval_count") or 0)
-        r.tokens_out = int(doc.get("eval_count") or 0)
+        uso = doc.get("usage") if isinstance(doc.get("usage"), dict) else {}
         r.turnos = 1
-        texto = (doc.get("message") or {}).get("content")
-        if not isinstance(texto, str) or not texto.strip():
-            r.erro = "o Ollama respondeu sem texto nenhum"
+        if api == "anthropic":
+            r.tokens_in = (int(uso.get("input_tokens") or 0)
+                           + int(uso.get("cache_read_input_tokens") or 0)
+                           + int(uso.get("cache_creation_input_tokens") or 0))
+            r.tokens_out = int(uso.get("output_tokens") or 0)
+            r.sessao = str(doc.get("id") or "")
+            parada = doc.get("stop_reason")
+            if parada == "refusal":
+                categoria = (doc.get("stop_details") or {}).get("category")
+                r.erro = f"{nome}: o modelo recusou o pedido" + (f" (categoria {categoria})" if categoria else "")
+                return
+            texto = "".join(b.get("text") or "" for b in doc.get("content") or []
+                            if isinstance(b, dict) and b.get("type") == "text")
+            cortada = parada == "max_tokens"
+        else:
+            r.tokens_in = int(uso.get("prompt_tokens") or 0)
+            r.tokens_out = int(uso.get("completion_tokens") or 0)
+            # O OpenRouter informa o custo em dólar da chamada; a OpenAI, não
+            if isinstance(uso.get("cost"), (int, float)):
+                r.custo = float(uso["cost"])
+            r.sessao = str(doc.get("id") or "")
+            escolha = (doc.get("choices") or [{}])[0]
+            escolha = escolha if isinstance(escolha, dict) else {}
+            mensagem = escolha.get("message") if isinstance(escolha.get("message"), dict) else {}
+            if mensagem.get("refusal"):
+                r.erro = limpo(f"{nome}: o modelo recusou o pedido: {mensagem['refusal']}")
+                return
+            texto = texto_de(mensagem.get("content"))
+            cortada = escolha.get("finish_reason") == "length"
+        r.limite_turnos = cortada
+        if not texto.strip():
+            r.erro = (f"{nome}: a resposta bateu no teto de tokens antes de sair qualquer texto "
+                      "(suba o max_tokens do pedido ou o ALFRED_MAX_TOKENS, ou baixe o esforço)"
+                      if cortada else f"a API da {nome} respondeu sem texto nenhum")
             return
         r.ok, r.texto = True, texto
 
@@ -1429,6 +1650,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.responder(200, {
                     "ok": True, "servico": "alfred", "versao": VERSAO,
                     "claude": claude, "codex": codex, "ollama": ollama,
+                    # só SE há chave — a chave em si nunca sai daqui
+                    "chaves_api": {a: bool((getattr(self.cfg, "chaves", None) or {}).get(a))
+                                   for a in PROVEDORES_API},
+                    "api_por_padrao": bool(getattr(self.cfg, "api", False)),
                     "historico": historico, "modelo": self.cfg.modelo or "(padrão do CLI)",
                     "esforco": self.cfg.esforco or "(padrão do CLI)",
                     "em_voo": p.em_voo, "paralelas": self.cfg.paralelas,
@@ -1527,7 +1752,8 @@ class Handler(BaseHTTPRequestHandler):
                        negadas=lista(req.get("disallowed_tools")),
                        ferramentas=ferramentas_de(req),
                        permissao=str(req.get("permission_mode") or ""),
-                       esforco=esforco_de(req), blocos=blocos,
+                       esforco=esforco_de(req), blocos=blocos, max_tokens=max_tokens_de(req),
+                       api=api_de(req),
                        progresso_rotulo=str(req.get("progresso_rotulo") or "")[:40],
                        registro=self.registro(
                            "/v1/chat/completions", req, cid, separar(msgs)[0],
@@ -1571,7 +1797,8 @@ class Handler(BaseHTTPRequestHandler):
                        turnos=int(req.get("max_turns") or 0),
                        negadas=lista(req.get("disallowed_tools")),
                        timeout=int(req.get("timeout_seconds") or 0),
-                       esforco=esforco_de(req), blocos=blocos,
+                       esforco=esforco_de(req), blocos=blocos, max_tokens=max_tokens_de(req),
+                       api=api_de(req),
                        registro=self.registro("/run", req, cid, sistema, novo, [("user", novo)], info))
 
     # ------------------------------------------------------------- memória
@@ -1913,6 +2140,28 @@ def esforco_de(req):
     return ""
 
 
+def api_de(req):
+    """O campo `api` do pedido: true = Claude e GPT pela API, com a chave;
+    false = pelo CLI. Ausente devolve None (vale o padrão do servidor, que de
+    fábrica é o CLI)."""
+    v = req.get("api")
+    if v is None:
+        return None
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "sim", "yes", "on")
+    return bool(v)
+
+
+def max_tokens_de(req):
+    """O teto de tokens da resposta, quando o cliente pede um. Só vale nos
+    provedores por chave de API; os CLIs e o Ollama não têm esse botão."""
+    for chave in ("max_completion_tokens", "max_tokens"):
+        v = req.get(chave)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            return v
+    return 0
+
+
 def ferramentas_de(req):
     """`tools` pedido pelo cliente, só com as de FERRAMENTAS_POR_CHAMADA; o
     resto é ignorado (vazio = as do servidor, que por padrão são nenhuma)."""
@@ -1951,6 +2200,7 @@ def flags(argv=None):
   alfred.py -m sonnet -n 4        # modelo mais barato, 4 chamadas em paralelo
   alfred.py -m claude-fable-5-1 -e max           # Fable 5.1 pensando o máximo
   alfred.py -m gpt-6.2-sol -e high               # padrão no Codex (GPT-6.2-Sol)
+  alfred.py -m openrouter:meta/llama-4           # padrão pela chave do OpenRouter (ALFRED_OPENROUTER_KEY)
   alfred.py --addr 127.0.0.1:8765,172.31.87.1:8765  # também na rede Docker do Treino IA
   alfred.py --ferramentas Read,Grep --turnos 4   # deixa o Claude ler arquivos
   curl -s localhost:8765/healthz  # está no ar?
@@ -2005,6 +2255,17 @@ http://127.0.0.1:8765/v1/chat/completions.""")
                    help="teto de um pedido, em MB, contando fotos e vídeos em base64 (padrão: 64)")
     p.add_argument("--ollama", default=os.getenv("ALFRED_OLLAMA") or "http://127.0.0.1:11434",
                    help="endereço da API do Ollama, para os modelos ollama:<nome> (padrão: http://127.0.0.1:11434)")
+    for api, prov in PROVEDORES_API.items():
+        p.add_argument(f"--{api}-url", default=os.getenv(f"ALFRED_{api.upper()}_URL") or prov["url"],
+                       help=f"endereço da API da {prov['nome']} (padrão: {prov['url']}); "
+                            f"a chave vem de {prov['env']}, só pelo ambiente")
+    p.add_argument("--api", action="store_true",
+                   default=os.getenv("ALFRED_API", "").strip().lower() in ("1", "sim", "true", "on"),
+                   help="Claude e GPT vão pela API (com a chave) quando o pedido não diz; o padrão é "
+                        "o CLI, e o pedido escolhe por chamada com o campo api (true/false)")
+    p.add_argument("--max-tokens", type=int, default=int(os.getenv("ALFRED_MAX_TOKENS") or 16000),
+                   help="teto de tokens da resposta nas chamadas pela API da Anthropic, quando o "
+                        "pedido não traz max_tokens (padrão: 16000)")
     p.add_argument("--db", default=os.getenv("ALFRED_DB") or caminho_db_padrao(),
                    help="o SQLite do histórico (padrão: ~/.local/share/alfred/alfred.db)")
     p.add_argument("--sem-historico", action="store_true",
@@ -2014,7 +2275,10 @@ http://127.0.0.1:8765/v1/chat/completions.""")
                    help="escreve o histórico inteiro em JSON (- = saída padrão) e sai, sem subir o servidor")
     p.add_argument("-v", "--verboso", action="store_true", help="loga o argv de cada chamada")
     p.add_argument("-V", "--version", action="version", version=f"alfred {VERSAO}")
-    return p.parse_args(argv)
+    cfg = p.parse_args(argv)
+    # Chave não tem flag de propósito: argv é público na máquina inteira (`ps`)
+    cfg.chaves = chaves_do_ambiente()
+    return cfg
 
 
 def exportar(cfg):
@@ -2115,6 +2379,14 @@ def main(argv=None, parar=None):
         f"timeout={cfg.timeout}s ferramentas={cfg.ferramentas or 'nenhuma'} permissao={cfg.permissao}")
     log(f"     ollama={cfg.ollama} ({ponte.versao_ollama()})  "
         f"histórico={'desligado' if ponte.memoria is None else cfg.db}")
+
+    com_chave = [a for a in PROVEDORES_API if cfg.chaves.get(a)]
+    log(f"     chaves de API: {', '.join(com_chave) or 'nenhuma'}  "
+        f"(Claude e GPT sem `api` no pedido: {'API' if cfg.api else 'CLI'})")
+    for a in com_chave:
+        u = urllib.parse.urlsplit(getattr(cfg, f"{a}_url"))
+        if u.scheme != "https" and u.hostname not in ("127.0.0.1", "localhost", "::1"):
+            log(f"!! {a}: {u.scheme}://{u.hostname} não é HTTPS — a chave vai viajar em texto claro")
 
     # SIGTERM (systemd, kill, `iniciar.sh parar`) encerra igual ao Ctrl+C: sem
     # isto o diretório temporário dos `claude` ficaria para trás.

@@ -7,6 +7,7 @@
 <p align="center">
   <b>O mordomo das suas IAs.</b><br>
   Uma API local, no formato da OpenAI, que serve o Claude Code, o Codex e o Ollama da sua máquina —
+  ou a Anthropic, a OpenAI e o OpenRouter pela sua chave de API —
   e lembra de tudo o que fez, num histórico que é só seu.
 </p>
 
@@ -23,7 +24,8 @@ devolve a resposta no formato que o cliente espera.
 ```
 seu programa ──POST /v1/chat/completions──▶ alfred ──┬─ claude -p ─────▶ Claude Code
              ◀── choices.0.message.content ──        ├─ codex exec ────▶ Codex (GPT)
-                                                     └─ HTTP /api/chat ▶ Ollama (local)
+                                                     ├─ HTTP /api/chat ▶ Ollama (local)
+                                                     └─ HTTPS + chave ─▶ Anthropic · OpenAI · OpenRouter
                                                             │
                                                             ▼
                                              ~/.local/share/alfred/alfred.db
@@ -31,8 +33,11 @@ seu programa ──POST /v1/chat/completions──▶ alfred ──┬─ claude
 ```
 
 - **Usa o login que já está na máquina**: sem chave de API, sem conta nova.
-- **Três provedores, uma API**: o campo `model` decide quem responde
-  (`sonnet`, `GPT-6.2-Sol`, `ollama:qwen3-coder:30b`…).
+- **Ou a sua chave de API**, se preferir: Anthropic, OpenAI e OpenRouter, direto
+  na API de cada um ([Chaves de API](#chaves-de-api)).
+- **Vários provedores, uma API**: o campo `model` decide quem responde
+  (`sonnet`, `GPT-6.2-Sol`, `ollama:qwen3-coder:30b`, `openrouter:meta/llama-4`…),
+  e `"api": true` troca o CLI pela API com a chave.
 - **Memória local**: toda pergunta e resposta fica num SQLite do dono, com
   conversas que continuam de onde pararam. Nada sai da máquina; exportar é um comando.
 - **Seguro por padrão**: a IA responde **sem ferramenta nenhuma** (não lê disco,
@@ -52,6 +57,7 @@ seu programa ──POST /v1/chat/completions──▶ alfred ──┬─ claude
 | **Claude Code** (`claude`) com login feito | modelos `opus`, `sonnet`, `haiku`, `fable` | ao menos um provedor |
 | **Codex** (`codex`) com login feito | modelos `GPT-…` | opcional |
 | **Ollama** rodando, com algum modelo baixado | modelos `ollama:<nome>`, 100% locais | opcional |
+| **Chave de API** da Anthropic, da OpenAI ou do OpenRouter | Claude e GPT com `"api": true`, e os modelos `openrouter:…`, sem CLI nenhum | opcional |
 | **ffmpeg** | vídeo e fotos grandes ou em HEIC | opcional |
 | `curl` | o `./iniciar.sh status` e os exemplos | recomendado |
 
@@ -147,6 +153,12 @@ argumentos extras vão direto ao `alfred.py` (`./iniciar.sh -e high`).
 | `ALFRED_CLAUDE` | `claude` do PATH | caminho do CLI do Claude Code. |
 | `ALFRED_CODEX` | `codex` do PATH | caminho do CLI do Codex. |
 | `ALFRED_OLLAMA` | `http://127.0.0.1:11434` | endereço da API do Ollama. |
+| `ALFRED_ANTHROPIC_KEY` | vazio | chave de API da Anthropic, usada quando um modelo do Claude vem com `"api": true`. **Só pelo `alfred.conf` ou pelo ambiente** — não existe flag. |
+| `ALFRED_OPENAI_KEY` | vazio | chave de API da OpenAI, usada quando um modelo GPT vem com `"api": true`. |
+| `ALFRED_API` | `0` | `1` = Claude e GPT vão pela API quando o pedido não traz o campo `api` (o padrão é o CLI). |
+| `ALFRED_OPENROUTER_KEY` | vazio | chave do OpenRouter, para os modelos `openrouter:<nome>`. |
+| `ALFRED_ANTHROPIC_URL`, `ALFRED_OPENAI_URL`, `ALFRED_OPENROUTER_URL` | o endereço oficial de cada um | para apontar a um proxy ou a um serviço compatível. |
+| `ALFRED_MAX_TOKENS` | `16000` | teto de tokens da resposta na API da Anthropic, quando o pedido não traz `max_tokens`. |
 | `ALFRED_DB` | `~/.local/share/alfred/alfred.db` | o SQLite do histórico. |
 | `ALFRED_HISTORICO` | `1` | `0` desliga o histórico: nada é gravado e `conversa_id` é recusado. |
 | `ALFRED_FFMPEG` | `ffmpeg` do PATH | caminho do ffmpeg. |
@@ -173,8 +185,91 @@ O provedor sai do campo `model`, por chamada:
 | `opus`, `sonnet`, `haiku`, `fable`, `claude-…`, `claude-code` ou vazio | Claude Code (`claude -p`) |
 | `GPT-6.2-Sol`, `gpt-6.1-terra`, `GPT-6 Luna`… (qualquer caixa), `codex:<slug>`, `openai:<slug>` | Codex (`codex exec`) |
 | `ollama:<nome>`, ex. `ollama:qwen3-coder:30b` | Ollama, direto pela API HTTP |
+| os mesmos modelos de Claude e GPT, com `"api": true` no pedido | API da Anthropic ou da OpenAI, com a chave ([Chaves de API](#chaves-de-api)) |
+| `openrouter:<nome>`, ex. `openrouter:anthropic/claude-sonnet-5.5` | OpenRouter, com a `ALFRED_OPENROUTER_KEY` |
 
-`GET /v1/models` lista tudo o que esta máquina tem disponível.
+`GET /v1/models` lista o que os CLIs e o Ollama desta máquina têm disponível
+(os modelos das APIs por chave não são listados: seria uma chamada de rede a
+cada consulta).
+
+### Chaves de API
+
+Quem não tem (ou não quer usar) o login de um CLI pode pôr a chave de API no
+`alfred.conf`:
+
+```ini
+ALFRED_ANTHROPIC_KEY=sk-ant-…
+ALFRED_OPENAI_KEY=sk-…
+ALFRED_OPENROUTER_KEY=sk-or-…
+```
+
+Reinicie (`./iniciar.sh parar && ./iniciar.sh fundo`). Para **Claude e GPT o
+modelo é o mesmo nos dois caminhos**, e quem escolhe é o campo opcional `api`
+do pedido:
+
+| `api` | Claude (`sonnet`, `claude-…`) | GPT (`GPT-6.2-Sol`, `gpt-…`) |
+|---|---|---|
+| ausente ou `false` (o padrão) | Claude Code (`claude -p`), com o login | Codex (`codex exec`), com o login |
+| `true` | API da Anthropic, com a `ALFRED_ANTHROPIC_KEY` | API da OpenAI, com a `ALFRED_OPENAI_KEY` |
+
+```bash
+# pelo CLI (como sempre)
+curl -s localhost:8765/v1/chat/completions -d '{"model":"claude-opus-5-5",
+  "messages":[{"role":"user","content":"oi"}]}'
+
+# pela API, com a chave
+curl -s localhost:8765/v1/chat/completions -d '{"model":"claude-opus-5-5","api":true,
+  "messages":[{"role":"user","content":"oi"}]}'
+curl -s localhost:8765/v1/chat/completions -d '{"model":"GPT-6.2-Sol","api":true, …}'
+
+# OpenRouter: só existe por chave, basta o prefixo
+curl -s localhost:8765/v1/chat/completions -d '{"model":"openrouter:anthropic/claude-sonnet-5.5", …}'
+```
+
+- O campo vale no `/run` também. Com o SDK da OpenAI, vai em `extra_body={"api": True}`.
+- `api: true` sem a chave do provedor falha dizendo qual variável falta — a
+  chamada **não cai para o CLI** sozinha (nem o contrário).
+- Os apelidos do Claude Code (`opus`, `sonnet`, `haiku`, `fable`) não existem na
+  API: com `api: true` viram o nome completo do modelo atual da família
+  (`sonnet` → `claude-sonnet-5-5`). Para fixar uma versão, mande o nome inteiro.
+- `ollama:…` e `openrouter:…` ignoram o campo: o primeiro é sempre local, o
+  segundo é sempre por chave.
+- Para inverter o padrão do servidor (Claude e GPT pela API quando o pedido não
+  diz nada), use `ALFRED_API=1`; um pedido com `"api": false` volta ao CLI.
+- A resposta diz por onde foi em `alfred.provedor`: `claude`/`codex` (CLI) ou
+  `anthropic`/`openai`/`openrouter` (API).
+
+O que vale nesses três caminhos:
+
+- Prompt de sistema, fotos e quadros de vídeo, conversa (`conversa_id`), prazo,
+  ticket (`agendar`) e cancelamento funcionam igual; fechar a conexão encerra o pedido.
+- **Sem ferramenta nenhuma**: o modelo só gera texto (`tools` é ignorado).
+- Esforço: na Anthropic vai como `output_config.effort` (`low` … `max`); na
+  OpenAI como `reasoning_effort` e no OpenRouter como `reasoning.effort`, onde
+  `max` e `ultra` viram `xhigh`. Um modelo que não aceita esforço responde com
+  o erro da própria API.
+- `max_tokens` (ou `max_completion_tokens`) do pedido é repassado. Na Anthropic
+  ele é obrigatório: sem o campo, vale o `ALFRED_MAX_TOKENS` (16000). Resposta
+  cortada no teto sai com `finish_reason: "length"`.
+- Custo: o OpenRouter informa o valor da chamada e ele entra em `custo_usd`; a
+  Anthropic e a OpenAI não informam, então sai 0 (os tokens vêm no `usage`).
+- A resposta vem inteira, sem streaming: `progresso_rotulo` não mostra andamento aqui.
+
+**O cuidado com a chave:**
+
+- Ela entra **só pelo `alfred.conf` ou pelo ambiente**. Não existe flag, porque
+  argv é público na máquina inteira (`ps`), e nenhum pedido HTTP consegue
+  informar ou trocar chave ou endereço.
+- O `iniciar.sh` deixa o `alfred.conf` em `0600`, e ele está fora do git.
+- Ao subir, o alfred **tira as chaves do ambiente**: o `claude`, o `codex` e o
+  `ffmpeg` que ele abre não as herdam.
+- A chave não aparece no log, no `/healthz` (que só diz **se** há chave, em
+  `chaves_api`), nas mensagens de erro (é trocada por `***` se a API a devolver)
+  nem no histórico.
+- Ela só viaja para o endereço configurado, por HTTPS com o certificado
+  conferido. Um `ALFRED_*_URL` sem HTTPS fora do `127.0.0.1` gera um aviso no log.
+- Com chave configurada, **quem alcança a porta gasta o seu saldo**: vale em
+  dobro a regra de ficar no `127.0.0.1` ou configurar o `ALFRED_TOKEN`.
 
 ### Ollama
 
@@ -288,8 +383,8 @@ outro endereço (uma rede Docker, a rede local), configure o `ALFRED_TOKEN`.
 python3 teste_alfred.py
 ```
 
-Nenhum teste gasta IA de verdade: o `claude`, o `codex` e o Ollama dos testes são
-falsos e registram o que receberam (argv, stdin, cwd, permissão dos arquivos), e o
+Nenhum teste gasta IA de verdade: o `claude`, o `codex`, o Ollama e as APIs por
+chave dos testes são falsos e registram o que receberam (argv, stdin, cwd, permissão dos arquivos), e o
 histórico vai para uma pasta temporária.
 
 ## Referência detalhada
@@ -432,6 +527,11 @@ resposta decide o próximo passo, não em tudo.
 --dir ''                cwd do claude; vazio = um temporário só dele
 --token ''              exige Authorization: Bearer <token>
 --ollama URL            API do Ollama (padrão: http://127.0.0.1:11434)
+--anthropic-url URL     API da Anthropic (a chave: ALFRED_ANTHROPIC_KEY, só pelo ambiente)
+--openai-url URL        API da OpenAI (a chave: ALFRED_OPENAI_KEY)
+--openrouter-url URL    API do OpenRouter (a chave: ALFRED_OPENROUTER_KEY)
+--api                   Claude e GPT pela API quando o pedido não traz o campo api
+--max-tokens 16000      teto da resposta na API da Anthropic sem max_tokens no pedido
 --db ARQUIVO            o SQLite do histórico (padrão: ~/.local/share/alfred/alfred.db)
 --sem-historico         não grava nada no histórico
 --exportar ARQUIVO      escreve o histórico em JSON (- = tela) e sai
