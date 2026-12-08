@@ -1199,7 +1199,7 @@ class ChavesDeAPI(Base):
     nenhum que um cliente (ou outro processo) consiga ler."""
 
     CHAVES = {"ALFRED_ANTHROPIC_KEY": "sk-ant-falsa-123", "ALFRED_OPENAI_KEY": "sk-falsa-456",
-              "ALFRED_OPENROUTER_KEY": "sk-or-falsa-789"}
+              "ALFRED_OPENROUTER_KEY": "sk-or-falsa-789", "ALFRED_NOTHOLY_KEY": "nh_live_falsa-012"}
 
     def sobe_api(self, *extra, chaves=None):
         FalsaAPI.pedidos = []
@@ -1210,7 +1210,8 @@ class ChavesDeAPI(Base):
         url = f"http://127.0.0.1:{srv.server_address[1]}"
         os.environ.update(self.CHAVES if chaves is None else chaves)
         self.addCleanup(lambda: [os.environ.pop(k, None) for k in self.CHAVES])
-        return self.sobe("--anthropic-url", url, "--openai-url", url, "--openrouter-url", url, *extra)
+        return self.sobe("--anthropic-url", url, "--openai-url", url, "--openrouter-url", url,
+                         "--notholy-url", url, *extra)
 
     def oi(self, modelo, **extra):
         return self.post("/v1/chat/completions", {"model": modelo, "messages": [
@@ -1301,6 +1302,27 @@ class ChavesDeAPI(Base):
         self.assertEqual(p["corpo"]["reasoning"], {"effort": "low"})
         self.assertNotIn("max_tokens", p["corpo"])
 
+    def test_notholy_vai_pela_chave_com_os_niveis_dela(self):
+        self.sobe_api("-e", "medium")
+        codigo, doc = self.oi("notholy:notholy-wisp", effort="max", max_tokens=50)
+        self.assertEqual(codigo, 200, doc)
+        self.assertEqual(doc["choices"][0]["message"]["content"], "CHAT notholy-wisp IMAGENS=0: oi")
+        self.assertEqual(doc["alfred"]["provedor"], "notholy")
+        p = FalsaAPI.pedidos[-1]
+        self.assertEqual(p["rota"], "/chat/completions")
+        self.assertEqual(p["cabecalhos"]["authorization"], "Bearer nh_live_falsa-012")
+        self.assertEqual(p["corpo"]["reasoning_effort"], "max")
+        self.assertEqual(p["corpo"]["max_tokens"], 50)
+        # o esforço padrão do servidor (medium) não existe na NotHoly: não vai
+        codigo, doc = self.oi("notholy:notholy-wisp")
+        self.assertEqual(codigo, 200, doc)
+        self.assertNotIn("reasoning_effort", FalsaAPI.pedidos[-1]["corpo"])
+        # e um nível que ela não tem é recusado antes de sair da máquina
+        antes = len(FalsaAPI.pedidos)
+        codigo, doc = self.oi("notholy:notholy-wisp", effort="xhigh")
+        self.assertNotEqual(codigo, 200)
+        self.assertEqual(len(FalsaAPI.pedidos), antes)
+
     def test_run_e_modelo_padrao_do_servidor(self):
         self.sobe_api("-m", "openrouter:meta/llama-4")
         codigo, doc = self.post("/run", {"prompt": "diga x"})
@@ -1331,7 +1353,7 @@ class ChavesDeAPI(Base):
         self.assertIn("ALFRED_ANTHROPIC_KEY", doc["error"]["message"])
         self.assertEqual(FalsaAPI.pedidos, [])
         _, saude = self.get("/healthz")
-        self.assertEqual(saude["chaves_api"], {"anthropic": False, "openai": True, "openrouter": False})
+        self.assertEqual(saude["chaves_api"], {"anthropic": False, "openai": True, "openrouter": False, "notholy": False})
 
     def test_a_chave_nao_vaza(self):
         self.sobe_api()
@@ -1340,7 +1362,7 @@ class ChavesDeAPI(Base):
             self.assertNotIn(v, os.environ)
         # nem no /healthz
         _, saude = self.get("/healthz")
-        self.assertEqual(saude["chaves_api"], {"anthropic": True, "openai": True, "openrouter": True})
+        self.assertEqual(saude["chaves_api"], {"anthropic": True, "openai": True, "openrouter": True, "notholy": True})
         for chave in self.CHAVES.values():
             self.assertNotIn(chave, json.dumps(saude))
         # nem num erro em que a API devolve o que recebeu, nem no histórico

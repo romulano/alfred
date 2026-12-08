@@ -6,7 +6,8 @@
 # claude-sonnet-5-5, claude-haiku-5-5, claude-fable-5-1) vão ao Claude Code;
 # um modelo do Codex (GPT-6.2-Sol, GPT-6.2-Astra, GPT-6.1-Terra, GPT-6-Luna…,
 # em qualquer caixa, ou codex:<slug>) vai ao Codex; ollama:<nome> vai ao Ollama;
-# openrouter:<nome> vai ao OpenRouter, com a chave configurada mais abaixo.
+# openrouter:<nome> vai ao OpenRouter e notholy:<nome> à NotHoly, com a chave
+# configurada mais abaixo.
 # Vazio = o padrão do CLI. Um cliente pode pedir outro modelo no campo "model".
 ALFRED_MODELO=sonnet
 
@@ -55,18 +56,21 @@ ALFRED_OLLAMA=
 #   {"model": "claude-opus-5-5"}               Claude Code (CLI) — o padrão
 #   {"model": "claude-opus-5-5", "api": true}  API da Anthropic, com a chave
 #   {"model": "GPT-6.2-Sol", "api": true}      API da OpenAI, com a chave
-# O OpenRouter só existe por chave: basta o modelo openrouter:<nome>.
+# O OpenRouter e a NotHoly só existem por chave: basta o modelo
+# openrouter:<nome> ou notholy:<nome> (ex.: notholy:notholy-wisp).
 # A chave fica só aqui (este arquivo é 0600 e está fora do git): não há flag
 # para ela, e o alfred a tira do ambiente antes de abrir qualquer processo.
 ALFRED_ANTHROPIC_KEY=
 ALFRED_OPENAI_KEY=
 ALFRED_OPENROUTER_KEY=
+ALFRED_NOTHOLY_KEY=
 # 1 = Claude e GPT vão pela API quando o pedido não traz "api" (padrão: 0, o CLI).
 ALFRED_API=0
 # Endereço de cada API (vazio = o oficial). Só mude para um proxy seu.
 ALFRED_ANTHROPIC_URL=
 ALFRED_OPENAI_URL=
 ALFRED_OPENROUTER_URL=
+ALFRED_NOTHOLY_URL=
 # Teto de tokens da resposta na API da Anthropic, quando o pedido não traz
 # max_tokens (vazio = 16000).
 ALFRED_MAX_TOKENS=
