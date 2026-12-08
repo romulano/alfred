@@ -97,6 +97,9 @@ ESFORCOS = ("low", "medium", "high", "xhigh", "max")
 # pesquisa na web: o prompt costuma levar texto de terceiros (um artigo
 # coletado), e uma injeção nele nunca pode ganhar Bash ou acesso a arquivo.
 FERRAMENTAS_POR_CHAMADA = ("WebSearch", "WebFetch")
+# O bloco que o modelo emite no modo function-calling (shim): uma cerca
+# ```tool_calls (ou ```json) com um array JSON de {name, arguments}.
+RE_BLOCO_TOOLS = re.compile(r"```(?:tool_calls|json)?[ \t]*\r?\n(.*?)```", re.DOTALL)
 # Os modos de permissão que um cliente pode pedir por chamada. Os outros
 # (`acceptEdits`, `bypassPermissions`, `auto`…) só o operador liga, por
 # `--permissao`: vindos do pedido, um prompt com texto de terceiros ganharia a
@@ -947,7 +950,7 @@ class Ponte:
 
     def chamar(self, sistema, prompt, *, modelo="", permissao="", turnos=0,
                negadas=None, ferramentas="", timeout=0, esforco="", vivo=None, blocos=None, progresso=None,
-               max_tokens=0, api=None):
+               max_tokens=0, api=None, sem_ferramentas=False):
         cfg = self.cfg
         permissao = permissao or cfg.permissao
         turnos = turnos or cfg.turnos
@@ -1038,13 +1041,15 @@ class Ponte:
                 # de vídeo) vira um arquivo 0600 anexado com -i, e o texto marca
                 # onde ela estava para a ordem não se perder.
                 entrada, imagens = self.entrada_codex(prompt, blocos)
-                liberadas = (ferramentas or cfg.ferramentas).split(",")
+                # sem_ferramentas: function-calling do cliente — o modelo não
+                # executa nada, só pede; quem chamou é que roda a ferramenta.
+                liberadas = [] if sem_ferramentas else (ferramentas or cfg.ferramentas).split(",")
                 argv = self.argv_codex(sistema_arq, modelo, esforco,
                                        web=bool({"WebSearch", "WebFetch"} & set(liberadas)), imagens=imagens)
             else:
                 argv = self.argv(sistema_arq, modelo, permissao, turnos, negadas or [],
-                                 ferramentas or cfg.ferramentas, esforco, stream=bool(blocos),
-                                 parcial=progresso is not None)
+                                 "" if sem_ferramentas else (ferramentas or cfg.ferramentas), esforco,
+                                 stream=bool(blocos), parcial=progresso is not None)
                 # Com mídia, o stdin é UMA mensagem de usuário em JSON com os blocos
                 entrada = (json.dumps({"type": "user", "message": {"role": "user", "content": blocos}}) + "\n"
                            if blocos else prompt)
@@ -1071,6 +1076,21 @@ class Ponte:
         finally:
             for arq in [sistema_arq, *imagens]:
                 if not arq:
+                # Shim de function-calling: sob contexto grande o modelo às vezes
+                # abre a cerca ```tool_calls e PARA sem o JSON (geração degenerada).
+                # Isso viraria "resposta de texto" e deixaria o cliente (ex.: ARTEX)
+                # sem a chamada esperada — travando o planner num no-op. Como a
+                # falha é intermitente, uma nova tentativa quase sempre resolve.
+                tentativas = 0
+                while (sem_ferramentas and r.ok and not blocos and progresso is None
+                       and "```tool_calls" in r.texto and extrair_tool_calls(r.texto) is None
+                       and tentativas < 2 and (vivo is None or vivo())):
+                    tentativas += 1
+                    log(f"shim: bloco tool_calls vazio/degenerado — retentativa {tentativas}")
+                    saida, erros, codigo, morto = self.rodar(argv, entrada, restante, vivo, progresso)
+                    r.stdout, r.stderr, r.saida = saida, erros, codigo
+                    self.ler(r, saida, erros, codigo, morto, restante, stream=False)
+                r.dur_ms = int((time.time() - t0) * 1000)
                     continue
                 try:
                     os.unlink(arq)
@@ -1591,6 +1611,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(corpo)))
             self.end_headers()
+    # Ligado por chat() quando o pedido traz `tools` de function-calling (formato
+    # OpenAI): aí o `claude` roda SEM ferramenta própria e a resposta vira
+    # tool_calls para quem chamou executar. Fora disso o caminho é o de sempre.
+    shim = False
             self.wfile.write(corpo)
         except (BrokenPipeError, ConnectionResetError):
             # O cliente já foi embora. Não é erro do servidor: é exatamente o
@@ -1750,8 +1774,23 @@ class Handler(BaseHTTPRequestHandler):
                        timeout=int(req.get("timeout_seconds") or 0),
                        turnos=int(req.get("max_turns") or 0),
                        negadas=lista(req.get("disallowed_tools")),
-                       ferramentas=ferramentas_de(req),
-                       permissao=str(req.get("permission_mode") or ""),
+        # Function-calling (formato OpenAI): o cliente mandou `tools` de função e
+        # espera EXECUTAR ele mesmo o que o modelo pedir. Então o modelo não pode
+        # ter ferramenta própria — ele descreve a chamada num bloco, que a
+        # resposta devolve como tool_calls. Mídia e function-calling não se
+        # misturam aqui; com mídia, segue o caminho normal.
+        tools_fn = [] if blocos else tools_openai(req)
+        self.shim = bool(tools_fn)
+        if self.shim:
+            sis_hist, prompt = separar_com_ferramentas(antigas + msgs)
+            sistema = "\n\n".join(p for p in (sis_hist, montar_sistema_ferramentas(tools_fn)) if p.strip())
+                       ferramentas="" if self.shim else ferramentas_de(req),
+                       sem_ferramentas=self.shim,
+                       # No shim o `claude` não tem ferramenta: plan mode não
+                       # protege nada e só confunde o modelo ("estou em plan
+                       # mode, não executo"). `default` tira esse ruído sem abrir
+                       # nada — não há ferramenta para liberar.
+                       permissao="default" if self.shim else str(req.get("permission_mode") or ""),
                        esforco=esforco_de(req), blocos=blocos, max_tokens=max_tokens_de(req),
                        api=api_de(req),
                        progresso_rotulo=str(req.get("progresso_rotulo") or "")[:40],
@@ -1955,13 +1994,23 @@ class Handler(BaseHTTPRequestHandler):
             "model": r.modelo,
             "choices": [{
                 "index": 0,
-                "message": {"role": "assistant", "content": r.texto},
-                "finish_reason": "length" if r.limite_turnos else "stop",
+                "message": mensagem,
+                "finish_reason": fim,
             }],
             "usage": {
                 "prompt_tokens": r.tokens_in,
                 "completion_tokens": r.tokens_out,
                 "total_tokens": r.tokens_in + r.tokens_out,
+        # Modo function-calling: se o modelo pediu ferramenta(s) no protocolo do
+        # shim, a resposta sai como tool_calls (content nulo, finish_reason
+        # tool_calls) para o cliente executar e devolver o resultado.
+        chamadas = extrair_tool_calls(r.texto) if self.shim else None
+        if chamadas:
+            mensagem = {"role": "assistant", "content": None, "tool_calls": chamadas}
+            fim = "tool_calls"
+        else:
+            mensagem = {"role": "assistant", "content": r.texto}
+            fim = "length" if r.limite_turnos else "stop"
             },
             "alfred": {"dur_ms": r.dur_ms, "custo_usd": r.custo,
                        "turnos": r.turnos, "sessao": r.sessao, "provedor": r.provedor,
@@ -2181,6 +2230,150 @@ def primeiras_linhas(s, n=3):
     if len(linhas) > n:
         linhas = linhas[:n] + ["…"]
     return " | ".join(linhas)
+
+def tools_openai(req):
+    """As ferramentas de function-calling (formato OpenAI) que o cliente mandou:
+    lista de {name, description, parameters}. Vazia quando não há `tools` de
+    função — aí o caminho normal (sem shim) continua valendo. Também aceita a
+    forma "achatada" (o próprio objeto já tem `name`), além da canônica
+    {"type":"function","function":{...}}."""
+    saida = []
+    for t in lista_bruta(req.get("tools")):
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else (t if t.get("name") else None)
+        if not isinstance(fn, dict) or not fn.get("name"):
+            continue
+        params = fn.get("parameters")
+        saida.append({
+            "name": str(fn["name"]),
+            "description": str(fn.get("description") or ""),
+            "parameters": params if isinstance(params, dict) else {},
+        })
+    return saida
+
+
+def montar_sistema_ferramentas(tools):
+    """O trecho de system que ensina o modelo a pedir ferramenta no protocolo do
+    shim. Vai DEPOIS do system do cliente (mais recente = manda no formato)."""
+    linhas = []
+    for t in tools:
+        cab = f"- {t['name']}"
+        if t["description"]:
+            cab += f": {t['description']}"
+        linhas.append(cab)
+        linhas.append("  parameters (JSON Schema): " + json.dumps(t["parameters"], ensure_ascii=False))
+    catalogo = "\n".join(linhas)
+    return (
+        "You are an autonomous agent driven by FUNCTION CALLING. You have NO shell, "
+        "file system or network access of your own: a separate runtime executes tools "
+        "for you and sends their output back.\n\n"
+        "Available tools:\n" + catalogo + "\n\n"
+        "TOOL-CALL PROTOCOL — follow it EXACTLY:\n"
+        "- To call one or more tools, reply with ONLY a single fenced code block tagged "
+        "tool_calls holding a JSON array; each item is {\"name\": \"<tool>\", "
+        "\"arguments\": { ... }}. Output nothing before or after the block.\n"
+        "  Example:\n"
+        "  ```tool_calls\n"
+        "  [{\"name\": \"Bash\", \"arguments\": {\"command\": \"id\"}}]\n"
+        "  ```\n"
+        "- To give your FINAL answer (no tool needed), reply in plain text with NO "
+        "tool_calls block.\n"
+        "- Never describe a call in prose and never invent tool output: either emit the "
+        "block or give the final answer. Real results are sent back so you can continue."
+    )
+
+
+def separar_com_ferramentas(msgs):
+    """Como separar(), mas preserva o histórico de function-calling: os
+    tool_calls de cada assistant e as mensagens role=tool viram texto marcado,
+    para o modelo enxergar o que já pediu e o que voltou."""
+    sistema, conversa = [], []
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        papel = str(m.get("role") or "user")
+        if papel == "system":
+            txt = texto_de(m.get("content"))
+            if txt.strip():
+                sistema.append(txt)
+            continue
+        if papel == "tool":
+            nome = m.get("name") or ""
+            marca = f"[tool result for {nome}]" if nome else "[tool result]"
+            conversa.append(f"{marca}\n{texto_de(m.get('content'))}")
+            continue
+        txt = texto_de(m.get("content")).strip()
+        bloco = ""
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list) and tcs:
+            chamadas = []
+            for tc in tcs:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if not isinstance(fn, dict) or not fn.get("name"):
+                    continue
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError:
+                        args = {"_raw": args}
+                chamadas.append({"name": fn.get("name"), "arguments": args if isinstance(args, dict) else {}})
+            if chamadas:
+                bloco = "```tool_calls\n" + json.dumps(chamadas, ensure_ascii=False) + "\n```"
+        corpo = "\n".join(p for p in (txt, bloco) if p)
+        if corpo:
+            conversa.append(f"[{papel}]\n{corpo}")
+    return "\n\n".join(sistema), "\n\n".join(conversa)
+
+
+def extrair_tool_calls(texto):
+    """Lê a resposta do modelo; se ela pede ferramenta(s) no protocolo do shim,
+    devolve a lista no formato OpenAI (tool_calls). Senão, None — e a resposta
+    segue como texto normal."""
+    if not texto or ("```" not in texto and "{" not in texto and "[" not in texto):
+        return None
+    candidatos = RE_BLOCO_TOOLS.findall(texto)
+    bruto = texto.strip()
+    if bruto[:1] in ("[", "{"):
+        candidatos.append(bruto)
+    for c in candidatos:
+        try:
+            dado = json.loads(c.strip())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(dado, dict) and isinstance(dado.get("tool_calls"), list):
+            dado = dado["tool_calls"]
+        elif isinstance(dado, dict) and dado.get("name"):
+            dado = [dado]
+        if not isinstance(dado, list):
+            continue
+        saida = []
+        for item in dado:
+            if not isinstance(item, dict):
+                continue
+            fn = item.get("function") if isinstance(item.get("function"), dict) else item
+            nome = fn.get("name")
+            if not nome:
+                continue
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                try:
+                    json.loads(args)
+                    args_str = args
+                except json.JSONDecodeError:
+                    args_str = json.dumps({"input": args}, ensure_ascii=False)
+            else:
+                args_str = json.dumps(args if isinstance(args, (dict, list)) else {}, ensure_ascii=False)
+            saida.append({
+                "id": "call_" + uuid.uuid4().hex[:24],
+                "type": "function",
+                "function": {"name": str(nome), "arguments": args_str},
+            })
+        if saida:
+            return saida
+    return None
+
 
 
 def log(*a):
