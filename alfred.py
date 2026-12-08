@@ -160,7 +160,7 @@ def modelo_ollama(modelo):
 # Para Claude e GPT o MODELO é o mesmo nos dois caminhos, e quem escolhe é o
 # campo `api` do pedido: ausente ou false (o padrão) = o CLI, com o login dele;
 # `"api": true` = a API, com a chave. O OpenRouter só existe por chave, então
-# basta o prefixo `openrouter:`.
+# basta o prefixo `openrouter:`; a NotHoly, idem, com `notholy:`.
 #
 # A chave só entra pelo ambiente (o alfred.conf, que o iniciar.sh carrega):
 # nunca por flag, porque argv é público na máquina inteira (`ps`), e nunca pelo
@@ -173,7 +173,14 @@ PROVEDORES_API = {
                "env": "ALFRED_OPENAI_KEY", "url": "https://api.openai.com/v1"},
     "openrouter": {"nome": "OpenRouter", "prefixos": ("openrouter:",),
                    "env": "ALFRED_OPENROUTER_KEY", "url": "https://openrouter.ai/api/v1"},
+    # Compatível com a OpenAI (/chat/completions, Authorization: Bearer nh_live_…)
+    "notholy": {"nome": "NotHoly", "prefixos": ("notholy:",),
+                "env": "ALFRED_NOTHOLY_KEY", "url": "https://api.notholy.com/v1"},
 }
+# Os níveis de raciocínio da NotHoly (reasoning_effort). Cada modelo aceita só
+# alguns (GET /v1/models → capabilities.reasoning_efforts) e a API recusa o
+# resto com 400, dizendo quais valem.
+ESFORCOS_NOTHOLY = ("off", "low", "high", "max")
 # A versão da API da Anthropic que este arquivo fala (cabeçalho anthropic-version)
 VERSAO_API_ANTHROPIC = "2026-10-21"
 # Os apelidos do Claude Code não existem na API: com `api: true` viram o nome
@@ -985,8 +992,15 @@ class Ponte:
             modelo = ollama
         elif codex:
             modelo = codex
-        esforco = (esforco or cfg.esforco or "").strip()
-        validos = ESFORCOS_CODEX if codex or api in ("openai", "openrouter") else ESFORCOS
+        if api == "notholy":
+            # Os níveis da NotHoly são outros (não há medium nem xhigh): o
+            # esforço padrão do servidor não vale lá, só o que o pedido trouxer.
+            # Sem ele, cada modelo usa o seu padrão.
+            esforco = (esforco or "").strip()
+            validos = ESFORCOS_NOTHOLY
+        else:
+            esforco = (esforco or cfg.esforco or "").strip()
+            validos = ESFORCOS_CODEX if codex or api in ("openai", "openrouter") else ESFORCOS
         # O Ollama não tem nível de esforço: o do servidor (ou do pedido) é ignorado
         if esforco and not ollama and esforco not in validos:
             r = Resultado()
@@ -1062,20 +1076,6 @@ class Ponte:
                 self.ler_codex(r, saida, erros, codigo, morto)
             else:
                 self.ler(r, saida, erros, codigo, morto, restante, stream=bool(blocos) or progresso is not None)
-            if r.ok and progresso is not None:
-                self.aprender(progresso)
-        except FileNotFoundError:
-            r.dur_ms = int((time.time() - t0) * 1000)
-            r.erro = (f"o CLI do Codex não está em {cfg.codex!r} — instale-o ou aponte --codex para o caminho certo"
-                      if codex else
-                      f"o CLI do Claude Code não está em {cfg.claude!r} — "
-                      "instale-o ou aponte --claude para o caminho certo")
-        except Exception as e:  # noqa: BLE001
-            r.dur_ms = int((time.time() - t0) * 1000)
-            r.erro = f"{type(e).__name__}: {e}"
-        finally:
-            for arq in [sistema_arq, *imagens]:
-                if not arq:
                 # Shim de function-calling: sob contexto grande o modelo às vezes
                 # abre a cerca ```tool_calls e PARA sem o JSON (geração degenerada).
                 # Isso viraria "resposta de texto" e deixaria o cliente (ex.: ARTEX)
@@ -1091,6 +1091,20 @@ class Ponte:
                     r.stdout, r.stderr, r.saida = saida, erros, codigo
                     self.ler(r, saida, erros, codigo, morto, restante, stream=False)
                 r.dur_ms = int((time.time() - t0) * 1000)
+            if r.ok and progresso is not None:
+                self.aprender(progresso)
+        except FileNotFoundError:
+            r.dur_ms = int((time.time() - t0) * 1000)
+            r.erro = (f"o CLI do Codex não está em {cfg.codex!r} — instale-o ou aponte --codex para o caminho certo"
+                      if codex else
+                      f"o CLI do Claude Code não está em {cfg.claude!r} — "
+                      "instale-o ou aponte --claude para o caminho certo")
+        except Exception as e:  # noqa: BLE001
+            r.dur_ms = int((time.time() - t0) * 1000)
+            r.erro = f"{type(e).__name__}: {e}"
+        finally:
+            for arq in [sistema_arq, *imagens]:
+                if not arq:
                     continue
                 try:
                     os.unlink(arq)
@@ -1270,8 +1284,8 @@ class Ponte:
                 corpo["max_completion_tokens" if api == "openai" else "max_tokens"] = max_tokens
             if esforco:
                 # `max` e `ultra` são nomes daqui; nessas APIs o topo é `xhigh`
-                nivel = "xhigh" if esforco in ("max", "ultra") else esforco
-                if api == "openai":
+                nivel = "xhigh" if esforco in ("max", "ultra") and api != "notholy" else esforco
+                if api in ("openai", "notholy"):
                     corpo["reasoning_effort"] = nivel
                 else:
                     corpo["reasoning"] = {"effort": nivel}
@@ -1597,6 +1611,10 @@ class Handler(BaseHTTPRequestHandler):
     server_version = f"alfred/{VERSAO}"
     ponte = None
     cfg = None
+    # Ligado por chat() quando o pedido traz `tools` de function-calling (formato
+    # OpenAI): aí o `claude` roda SEM ferramenta própria e a resposta vira
+    # tool_calls para quem chamou executar. Fora disso o caminho é o de sempre.
+    shim = False
 
     # ------------------------------------------------------------- utilidades
 
@@ -1611,10 +1629,6 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(corpo)))
             self.end_headers()
-    # Ligado por chat() quando o pedido traz `tools` de function-calling (formato
-    # OpenAI): aí o `claude` roda SEM ferramenta própria e a resposta vira
-    # tool_calls para quem chamou executar. Fora disso o caminho é o de sempre.
-    shim = False
             self.wfile.write(corpo)
         except (BrokenPipeError, ConnectionResetError):
             # O cliente já foi embora. Não é erro do servidor: é exatamente o
@@ -1760,6 +1774,16 @@ class Handler(BaseHTTPRequestHandler):
         except ErroMidia as e:
             self.erro(400, str(e))
             return
+        # Function-calling (formato OpenAI): o cliente mandou `tools` de função e
+        # espera EXECUTAR ele mesmo o que o modelo pedir. Então o modelo não pode
+        # ter ferramenta própria — ele descreve a chamada num bloco, que a
+        # resposta devolve como tool_calls. Mídia e function-calling não se
+        # misturam aqui; com mídia, segue o caminho normal.
+        tools_fn = [] if blocos else tools_openai(req)
+        self.shim = bool(tools_fn)
+        if self.shim:
+            sis_hist, prompt = separar_com_ferramentas(antigas + msgs)
+            sistema = "\n\n".join(p for p in (sis_hist, montar_sistema_ferramentas(tools_fn)) if p.strip())
         if not prompt.strip() and not blocos:
             self.erro(400, "nenhuma mensagem de usuário com conteúdo")
             return
@@ -1774,16 +1798,6 @@ class Handler(BaseHTTPRequestHandler):
                        timeout=int(req.get("timeout_seconds") or 0),
                        turnos=int(req.get("max_turns") or 0),
                        negadas=lista(req.get("disallowed_tools")),
-        # Function-calling (formato OpenAI): o cliente mandou `tools` de função e
-        # espera EXECUTAR ele mesmo o que o modelo pedir. Então o modelo não pode
-        # ter ferramenta própria — ele descreve a chamada num bloco, que a
-        # resposta devolve como tool_calls. Mídia e function-calling não se
-        # misturam aqui; com mídia, segue o caminho normal.
-        tools_fn = [] if blocos else tools_openai(req)
-        self.shim = bool(tools_fn)
-        if self.shim:
-            sis_hist, prompt = separar_com_ferramentas(antigas + msgs)
-            sistema = "\n\n".join(p for p in (sis_hist, montar_sistema_ferramentas(tools_fn)) if p.strip())
                        ferramentas="" if self.shim else ferramentas_de(req),
                        sem_ferramentas=self.shim,
                        # No shim o `claude` não tem ferramenta: plan mode não
@@ -1987,6 +2001,16 @@ class Handler(BaseHTTPRequestHandler):
             }
         if not r.ok:
             return 502, {"error": {"message": r.erro, "type": "claude_code_error"}}
+        # Modo function-calling: se o modelo pediu ferramenta(s) no protocolo do
+        # shim, a resposta sai como tool_calls (content nulo, finish_reason
+        # tool_calls) para o cliente executar e devolver o resultado.
+        chamadas = extrair_tool_calls(r.texto) if self.shim else None
+        if chamadas:
+            mensagem = {"role": "assistant", "content": None, "tool_calls": chamadas}
+            fim = "tool_calls"
+        else:
+            mensagem = {"role": "assistant", "content": r.texto}
+            fim = "length" if r.limite_turnos else "stop"
         return 200, {
             "id": "chatcmpl-" + uuid.uuid4().hex[:24],
             "object": "chat.completion",
@@ -2001,16 +2025,6 @@ class Handler(BaseHTTPRequestHandler):
                 "prompt_tokens": r.tokens_in,
                 "completion_tokens": r.tokens_out,
                 "total_tokens": r.tokens_in + r.tokens_out,
-        # Modo function-calling: se o modelo pediu ferramenta(s) no protocolo do
-        # shim, a resposta sai como tool_calls (content nulo, finish_reason
-        # tool_calls) para o cliente executar e devolver o resultado.
-        chamadas = extrair_tool_calls(r.texto) if self.shim else None
-        if chamadas:
-            mensagem = {"role": "assistant", "content": None, "tool_calls": chamadas}
-            fim = "tool_calls"
-        else:
-            mensagem = {"role": "assistant", "content": r.texto}
-            fim = "length" if r.limite_turnos else "stop"
             },
             "alfred": {"dur_ms": r.dur_ms, "custo_usd": r.custo,
                        "turnos": r.turnos, "sessao": r.sessao, "provedor": r.provedor,
@@ -2217,20 +2231,6 @@ def ferramentas_de(req):
     return ",".join(f for f in lista(req.get("tools")) if f in FERRAMENTAS_POR_CHAMADA)
 
 
-def lista(v):
-    if isinstance(v, list):
-        return [str(x) for x in v if str(x).strip()]
-    if isinstance(v, str) and v.strip():
-        return [p.strip() for p in v.split(",") if p.strip()]
-    return []
-
-
-def primeiras_linhas(s, n=3):
-    linhas = [l for l in (s or "").strip().splitlines() if l.strip()]
-    if len(linhas) > n:
-        linhas = linhas[:n] + ["…"]
-    return " | ".join(linhas)
-
 def tools_openai(req):
     """As ferramentas de function-calling (formato OpenAI) que o cliente mandou:
     lista de {name, description, parameters}. Vazia quando não há `tools` de
@@ -2375,6 +2375,20 @@ def extrair_tool_calls(texto):
     return None
 
 
+def lista(v):
+    if isinstance(v, list):
+        return [str(x) for x in v if str(x).strip()]
+    if isinstance(v, str) and v.strip():
+        return [p.strip() for p in v.split(",") if p.strip()]
+    return []
+
+
+def primeiras_linhas(s, n=3):
+    linhas = [l for l in (s or "").strip().splitlines() if l.strip()]
+    if len(linhas) > n:
+        linhas = linhas[:n] + ["…"]
+    return " | ".join(linhas)
+
 
 def log(*a):
     print("[alfred]", *a, file=sys.stderr, flush=True)
@@ -2394,6 +2408,7 @@ def flags(argv=None):
   alfred.py -m claude-fable-5-1 -e max           # Fable 5.1 pensando o máximo
   alfred.py -m gpt-6.2-sol -e high               # padrão no Codex (GPT-6.2-Sol)
   alfred.py -m openrouter:meta/llama-4           # padrão pela chave do OpenRouter (ALFRED_OPENROUTER_KEY)
+  alfred.py -m notholy:notholy-wisp              # padrão pela chave da NotHoly (ALFRED_NOTHOLY_KEY)
   alfred.py --addr 127.0.0.1:8765,172.31.87.1:8765  # também na rede Docker do Treino IA
   alfred.py --ferramentas Read,Grep --turnos 4   # deixa o Claude ler arquivos
   curl -s localhost:8765/healthz  # está no ar?
