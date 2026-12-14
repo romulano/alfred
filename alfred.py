@@ -217,6 +217,38 @@ def modelo_pela_api(modelo):
     return "anthropic", (nome if RE_MODELO_OLLAMA.match(nome) else "")
 
 
+RE_USO = re.compile(r"^(Current [^:\n]+):\s*(\d+(?:\.\d+)?)%\s*used(?:\s*·\s*(.*))?$", re.M)
+USO_TTL_S = 30
+_uso = {"t": 0.0, "doc": None}
+_uso_lock = threading.Lock()
+
+
+def ler_uso(claude, ttl=USO_TTL_S):
+    """% do plano do Claude Code pelo `/usage` do CLI: não chama o modelo, não
+    gasta token. Guarda por `ttl` segundos para vários clientes não subirem um
+    CLI cada."""
+    with _uso_lock:
+        if _uso["doc"] is not None and time.time() - _uso["t"] < ttl:
+            return dict(_uso["doc"], cache=True)
+        p = subprocess.run(
+            [claude, "-p", "/usage", "--output-format", "json", "--no-session-persistence",
+             "--strict-mcp-config", "--setting-sources", "", "--tools", ""],
+            capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
+        try:
+            texto = str(json.loads(p.stdout).get("result") or "")
+        except ValueError:
+            raise RuntimeError(f"/usage não devolveu JSON (saída {p.returncode}): {(p.stderr or p.stdout)[-300:]}")
+        janelas = [{"nome": m.group(1).strip(), "percentual": float(m.group(2)),
+                    "detalhe": (m.group(3) or "").strip()} for m in RE_USO.finditer(texto)]
+        if not janelas:
+            raise RuntimeError(f"/usage sem percentual reconhecível: {texto[:300]}")
+        principal = next((j for j in janelas if "all models" in j["nome"].lower()), janelas[0])
+        doc = {"percentual": principal["percentual"], "janela": principal["nome"],
+               "janelas": janelas, "lido_em": int(time.time())}
+        _uso.update(t=time.time(), doc=doc)
+        return dict(doc, cache=False)
+
+
 def chaves_do_ambiente():
     """As chaves de API configuradas, TIRADAS do ambiente: o `claude`, o
     `codex` e o ffmpeg que sobem daqui herdariam o ambiente inteiro, e nenhum
@@ -1702,6 +1734,14 @@ class Handler(BaseHTTPRequestHandler):
                               "quadros_video": self.cfg.quadros_video, "max_corpo_mb": self.cfg.max_corpo_mb},
                 })
             return
+        if rota == "/v1/usage":
+            if not self.autorizado():
+                return
+            try:
+                self.responder(200, ler_uso(self.cfg.claude))
+            except (OSError, subprocess.TimeoutExpired, RuntimeError) as e:
+                self.erro(502, f"não consegui ler o uso do plano: {e}", tipo="usage_error")
+            return
         if rota == "/v1/models":
             agora = int(time.time())
             self.responder(200, {"object": "list", "data": [
@@ -1718,7 +1758,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.rotas_historico("GET", rota, urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)):
             return
         self.erro(404, f"rota {rota} não existe (tente /v1/chat/completions, /run, /jobs/<id>, "
-                       "/v1/conversas, /v1/historico, /v1/exportar, /healthz)")
+                       "/v1/usage, /v1/conversas, /v1/historico, /v1/exportar, /healthz)")
 
     def do_DELETE(self):
         if not self.autorizado():
