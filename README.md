@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <b>O mordomo das suas IAs.</b><br>
+  <b>O pombo-correio das suas IAs.</b><br>
   Uma API local, no formato da OpenAI, que serve o Claude Code, o Codex e o Ollama da sua máquina —
   ou a Anthropic, a OpenAI e o OpenRouter pela sua chave de API —
   e lembra de tudo o que fez, num histórico que é só seu.
