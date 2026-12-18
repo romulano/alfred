@@ -1177,12 +1177,24 @@ class FalsaAPI(BaseHTTPRequestHandler):
                 self.responder(404, {"error": {"message": "The model `sumido` does not exist",
                                                "type": "invalid_request_error", "code": "model_not_found"}})
                 return
+            if corpo.get("tools") and corpo["messages"][-1]["role"] != "tool":
+                # function-calling nativo: pede a primeira ferramenta, sem texto
+                nome = corpo["tools"][0]["function"]["name"]
+                self.responder(200, {"id": "chatcmpl-falso", "choices": [{
+                    "index": 0, "finish_reason": "tool_calls",
+                    "message": {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "call_nativo", "type": "function",
+                        "function": {"name": nome, "arguments": "{\"command\": \"id\"}"}}]}}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 5}})
+                return
             c = corpo["messages"][-1]["content"]
             n = sum(1 for b in c if b.get("type") == "image_url") if isinstance(c, list) else 0
             texto = c if isinstance(c, str) else " | ".join(b["text"] for b in c if b.get("type") == "text")
             uso = {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17}
             if modelo.startswith("meta/"):
                 uso["cost"] = 0.0042
+            if modelo.startswith("cacheado/"):
+                uso["prompt_tokens_details"] = {"cached_tokens": 8}
             self.responder(200, {"id": "chatcmpl-falso", "choices": [{
                 "index": 0, "finish_reason": "stop",
                 "message": {"role": "assistant", "content": f"CHAT {modelo} IMAGENS={n}: {texto[:60]}"}}],
@@ -1199,7 +1211,8 @@ class ChavesDeAPI(Base):
     nenhum que um cliente (ou outro processo) consiga ler."""
 
     CHAVES = {"ALFRED_ANTHROPIC_KEY": "sk-ant-falsa-123", "ALFRED_OPENAI_KEY": "sk-falsa-456",
-              "ALFRED_OPENROUTER_KEY": "sk-or-falsa-789", "ALFRED_NOTHOLY_KEY": "nh_live_falsa-012"}
+              "ALFRED_OPENROUTER_KEY": "sk-or-falsa-789", "ALFRED_NOTHOLY_KEY": "nh_live_falsa-012",
+              "ALFRED_NVIDIA_KEY": "nvapi-falsa-345"}
 
     def sobe_api(self, *extra, chaves=None):
         FalsaAPI.pedidos = []
@@ -1211,7 +1224,7 @@ class ChavesDeAPI(Base):
         os.environ.update(self.CHAVES if chaves is None else chaves)
         self.addCleanup(lambda: [os.environ.pop(k, None) for k in self.CHAVES])
         return self.sobe("--anthropic-url", url, "--openai-url", url, "--openrouter-url", url,
-                         "--notholy-url", url, *extra)
+                         "--notholy-url", url, "--nvidia-url", url, "--colibri-url", url, *extra)
 
     def oi(self, modelo, **extra):
         return self.post("/v1/chat/completions", {"model": modelo, "messages": [
@@ -1223,8 +1236,10 @@ class ChavesDeAPI(Base):
         self.assertEqual(codigo, 200, doc)
         self.assertEqual(doc["choices"][0]["message"]["content"], "ANTHROPIC claude-opus-5-5 IMAGENS=0: oi")
         self.assertEqual(doc["alfred"]["provedor"], "anthropic")
-        # as três parcelas de entrada somadas, como no caminho do CLI
-        self.assertEqual(doc["usage"], {"prompt_tokens": 123, "completion_tokens": 7, "total_tokens": 130})
+        # as três parcelas de entrada somadas, como no caminho do CLI; a leitura
+        # de cache vai à parte, no campo que os clientes OpenAI já leem
+        self.assertEqual(doc["usage"], {"prompt_tokens": 123, "completion_tokens": 7, "total_tokens": 130,
+                                        "prompt_tokens_details": {"cached_tokens": 20}})
         p = FalsaAPI.pedidos[-1]
         self.assertEqual(p["rota"], "/v1/messages")
         self.assertEqual(p["cabecalhos"]["x-api-key"], "sk-ant-falsa-123")
@@ -1234,6 +1249,29 @@ class ChavesDeAPI(Base):
                                       "output_config": {"effort": "high"}})
         self.assertFalse(os.path.exists(self.log), "o claude não podia ter sido chamado")
         self.assertFalse(os.path.exists(self.log_codex), "o codex não podia ter sido chamado")
+
+    def test_cache_de_prompt_chave_vai_ao_openrouter_e_acerto_volta_ao_cliente(self):
+        self.sobe_api()
+        codigo, doc = self.oi("openrouter:cacheado/x", prompt_cache_key="missao-42")
+        self.assertEqual(codigo, 200, doc)
+        self.assertEqual(FalsaAPI.pedidos[-1]["corpo"]["prompt_cache_key"], "missao-42")
+        self.assertEqual(doc["usage"]["prompt_tokens_details"], {"cached_tokens": 8})
+        # outra missão, outra chave: cada pedido leva só a sua
+        codigo, doc = self.oi("openrouter:cacheado/x", prompt_cache_key="missao-43")
+        self.assertEqual(codigo, 200, doc)
+        self.assertEqual(FalsaAPI.pedidos[-1]["corpo"]["prompt_cache_key"], "missao-43")
+
+    def test_cache_de_prompt_sem_chave_e_provedor_que_nao_conhece_o_campo(self):
+        self.sobe_api()
+        # sem chave no pedido: o campo não é inventado, e sem acerto o usage fica como sempre
+        codigo, doc = self.oi("openrouter:meta/x")
+        self.assertEqual(codigo, 200, doc)
+        self.assertNotIn("prompt_cache_key", FalsaAPI.pedidos[-1]["corpo"])
+        self.assertNotIn("prompt_tokens_details", doc["usage"])
+        # a NotHoly não conhece o campo: não vai, para não arriscar um 400
+        codigo, doc = self.oi("notholy:x", prompt_cache_key="missao-42")
+        self.assertEqual(codigo, 200, doc)
+        self.assertNotIn("prompt_cache_key", FalsaAPI.pedidos[-1]["corpo"])
 
     def test_sem_api_true_claude_e_gpt_continuam_no_cli(self):
         self.sobe_api()
@@ -1323,6 +1361,94 @@ class ChavesDeAPI(Base):
         self.assertNotEqual(codigo, 200)
         self.assertEqual(len(FalsaAPI.pedidos), antes)
 
+    def test_nvidia_vai_pela_chave_com_o_nome_do_dono(self):
+        self.sobe_api("-e", "max")
+        codigo, doc = self.oi("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b")
+        self.assertEqual(codigo, 200, doc)
+        self.assertEqual(doc["alfred"]["provedor"], "nvidia")
+        self.assertEqual(doc["choices"][0]["message"]["content"],
+                         "CHAT nvidia/nemotron-3.5-super-vl-120b-a12b IMAGENS=0: oi")
+        p = FalsaAPI.pedidos[-1]
+        self.assertEqual(p["rota"], "/chat/completions")
+        self.assertEqual(p["cabecalhos"]["authorization"], "Bearer nvapi-falsa-345")
+        # o esforço padrão do servidor não vai; o do pedido vai como veio
+        self.assertNotIn("reasoning_effort", p["corpo"])
+        codigo, doc = self.oi("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b", effort="medium")
+        self.assertEqual(codigo, 200, doc)
+        self.assertEqual(FalsaAPI.pedidos[-1]["corpo"]["reasoning_effort"], "medium")
+
+    def test_colab(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, ALFRED_COLAB_KEY="teste"):
+            self.sobe("--colab-url", "https://colab.example/v1/")
+        self.assertIn("colab:qwen3-14b", [m["id"] for m in self.get("/v1/models")[1]["data"]])
+        resposta = b'{"choices":[{"message":{"content":"12"}}]}'
+        with patch.object(self.ponte, "http_vigiado", side_effect=lambda enviar, *_:
+                          (200, resposta, None, enviar())), patch.object(
+                              self.ponte, "_conexao_api", return_value=None) as envio:
+            codigo, doc = self.oi("colab:qwen3-14b", max_tokens=8)
+        self.assertEqual(codigo, 200, doc)
+        url, dados, headers, _ = envio.call_args.args
+        self.assertEqual(url, "https://colab.example/v1/chat/completions")
+        self.assertEqual(headers["Authorization"], "Bearer teste")
+        self.assertEqual(json.loads(dados), {"model": "qwen3-14b", "max_tokens": 8,
+                         "messages": [{"role": "system", "content": "seja breve"},
+                                      {"role": "user", "content": "oi"}]})
+        self.assertEqual(doc["choices"][0]["message"]["content"], "12")
+
+    def test_colab_url(self):
+        for url in ("http://host/v1", "https:///v1", "https://colab.research.google.com/drive/id"):
+            self.assertFalse(alfred.url_colab_valida(url))
+
+    def test_colibri_local_vai_sem_chave(self):
+        self.sobe_api("-e", "max")
+        codigo, doc = self.oi("colibri:qwen3-coder-30b")
+        self.assertEqual(codigo, 200, doc)
+        self.assertEqual(doc["alfred"]["provedor"], "colibri")
+        self.assertEqual(doc["choices"][0]["message"]["content"], "CHAT qwen3-coder-30b IMAGENS=0: oi")
+        p = FalsaAPI.pedidos[-1]
+        self.assertEqual(p["rota"], "/chat/completions")
+        # local: nenhuma chave de ninguém vai junto
+        self.assertNotIn("authorization", p["cabecalhos"])
+        # o esforço padrão do servidor não vai; o do pedido, nos níveis do coli serve
+        self.assertNotIn("reasoning_effort", p["corpo"])
+        codigo, doc = self.oi("colibri:qwen3-coder-30b", effort="low")
+        self.assertEqual(codigo, 200, doc)
+        self.assertEqual(FalsaAPI.pedidos[-1]["corpo"]["reasoning_effort"], "low")
+        n = len(FalsaAPI.pedidos)
+        codigo, doc = self.oi("colibri:qwen3-coder-30b", effort="max")
+        self.assertEqual(codigo, 502, doc)
+        self.assertIn("não existe", doc["error"]["message"])
+        self.assertEqual(len(FalsaAPI.pedidos), n)
+
+    def test_function_calling_vai_nativo_na_api_compativel(self):
+        self.sobe_api()
+        tools = [{"type": "function", "function": {"name": "Bash", "description": "roda um comando",
+                                                   "parameters": {"type": "object"}}}]
+        msgs = [{"role": "system", "content": "seja breve"}, {"role": "user", "content": "quem sou eu?"}]
+        codigo, doc = self.post("/v1/chat/completions",
+                                {"model": "notholy:notholy-vector", "messages": msgs, "tools": tools})
+        self.assertEqual(codigo, 200, doc)
+        escolha = doc["choices"][0]
+        self.assertEqual(escolha["finish_reason"], "tool_calls")
+        self.assertIsNone(escolha["message"]["content"])
+        self.assertEqual(escolha["message"]["tool_calls"][0]["id"], "call_nativo")
+        self.assertEqual(escolha["message"]["tool_calls"][0]["function"]["name"], "Bash")
+        p = FalsaAPI.pedidos[-1]["corpo"]
+        # as ferramentas e a conversa vão como vieram, sem o protocolo do shim
+        self.assertEqual(p["tools"], tools)
+        self.assertEqual(p["messages"], msgs)
+        # a volta: o resultado da ferramenta segue nativo, e a resposta final é texto
+        msgs += [{"role": "assistant", "content": None, "tool_calls": escolha["message"]["tool_calls"]},
+                 {"role": "tool", "tool_call_id": "call_nativo", "content": "uid=1000"}]
+        codigo, doc = self.post("/v1/chat/completions",
+                                {"model": "notholy:notholy-vector", "messages": msgs, "tools": tools})
+        self.assertEqual(codigo, 200, doc)
+        self.assertEqual(doc["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(doc["choices"][0]["message"]["content"], "CHAT notholy-vector IMAGENS=0: uid=1000")
+        self.assertEqual(FalsaAPI.pedidos[-1]["corpo"]["messages"][-1],
+                         {"role": "tool", "tool_call_id": "call_nativo", "content": "uid=1000"})
+
     def test_run_e_modelo_padrao_do_servidor(self):
         self.sobe_api("-m", "openrouter:meta/llama-4")
         codigo, doc = self.post("/run", {"prompt": "diga x"})
@@ -1353,7 +1479,7 @@ class ChavesDeAPI(Base):
         self.assertIn("ALFRED_ANTHROPIC_KEY", doc["error"]["message"])
         self.assertEqual(FalsaAPI.pedidos, [])
         _, saude = self.get("/healthz")
-        self.assertEqual(saude["chaves_api"], {"anthropic": False, "openai": True, "openrouter": False, "notholy": False})
+        self.assertEqual(saude["chaves_api"], {"anthropic": False, "openai": True, "openrouter": False, "notholy": False, "nvidia": False, "colibri": False, "colab": False})
 
     def test_a_chave_nao_vaza(self):
         self.sobe_api()
@@ -1362,7 +1488,7 @@ class ChavesDeAPI(Base):
             self.assertNotIn(v, os.environ)
         # nem no /healthz
         _, saude = self.get("/healthz")
-        self.assertEqual(saude["chaves_api"], {"anthropic": True, "openai": True, "openrouter": True, "notholy": True})
+        self.assertEqual(saude["chaves_api"], {"anthropic": True, "openai": True, "openrouter": True, "notholy": True, "nvidia": True, "colibri": False, "colab": False})
         for chave in self.CHAVES.values():
             self.assertNotIn(chave, json.dumps(saude))
         # nem num erro em que a API devolve o que recebeu, nem no histórico

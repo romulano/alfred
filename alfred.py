@@ -160,13 +160,16 @@ def modelo_ollama(modelo):
 # Para Claude e GPT o MODELO é o mesmo nos dois caminhos, e quem escolhe é o
 # campo `api` do pedido: ausente ou false (o padrão) = o CLI, com o login dele;
 # `"api": true` = a API, com a chave. O OpenRouter só existe por chave, então
-# basta o prefixo `openrouter:`; a NotHoly, idem, com `notholy:`.
+# basta o prefixo `openrouter:`; a NotHoly e a NVIDIA, idem, com `notholy:` e
+# `nvidia:`.
 #
 # A chave só entra pelo ambiente (o alfred.conf, que o iniciar.sh carrega):
 # nunca por flag, porque argv é público na máquina inteira (`ps`), e nunca pelo
 # pedido HTTP. O endereço também é só do operador: o pedido não escolhe o host
 # para onde a chave viaja.
 PROVEDORES_API = {
+    "colab": {"nome": "Colab", "prefixos": ("colab:",),
+              "env": "ALFRED_COLAB_KEY", "url": ""},
     "anthropic": {"nome": "Anthropic", "prefixos": (),
                   "env": "ALFRED_ANTHROPIC_KEY", "url": "https://api.anthropic.com"},
     "openai": {"nome": "OpenAI", "prefixos": (),
@@ -176,7 +179,19 @@ PROVEDORES_API = {
     # Compatível com a OpenAI (/chat/completions, Authorization: Bearer nh_live_…)
     "notholy": {"nome": "NotHoly", "prefixos": ("notholy:",),
                 "env": "ALFRED_NOTHOLY_KEY", "url": "https://api.notholy.com/v1"},
+    # NVIDIA NIM (build.nvidia.com), compatível com a OpenAI. O nome do modelo
+    # leva o dono: nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b
+    "nvidia": {"nome": "NVIDIA", "prefixos": ("nvidia:",),
+               "env": "ALFRED_NVIDIA_KEY", "url": "https://integrate.api.nvidia.com/v1"},
+    # Colibri (JustVugg/colibri) rodando nesta máquina: `coli serve`, compatível
+    # com a OpenAI. Local, então a chave é opcional (só se o serve subiu com
+    # --api-key). O nome depois do prefixo tem que ser o --model-id do serve:
+    # colibri:qwen3-coder-30b
+    "colibri": {"nome": "Colibri", "prefixos": ("colibri:",), "sem_chave": True,
+                "env": "ALFRED_COLIBRI_KEY", "url": "http://127.0.0.1:8000/v1"},
 }
+# Os níveis que o `coli serve` aceita em reasoning_effort (o resto é 400)
+ESFORCOS_COLIBRI = ("none", "off", "minimal", "low", "medium", "high", "xhigh")
 # Os níveis de raciocínio da NotHoly (reasoning_effort). Cada modelo aceita só
 # alguns (GET /v1/models → capabilities.reasoning_efforts) e a API recusa o
 # resto com 400, dizendo quais valem.
@@ -188,6 +203,16 @@ VERSAO_API_ANTHROPIC = "2026-10-21"
 # inteiro (claude-opus-5-5), que vale igual nos dois caminhos.
 APELIDOS_ANTHROPIC = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5",
                       "haiku": "claude-haiku-5-5", "fable": "claude-fable-5-2"}
+
+
+def url_colab_valida(base):
+    try:
+        u = urllib.parse.urlsplit(base)
+        return (u.scheme == "https" and bool(u.hostname) and u.port != 0
+                and u.username is None and u.path.rstrip("/") == "/v1"
+                and not u.query and not u.fragment)
+    except ValueError:
+        return False
 
 
 def modelo_api(modelo):
@@ -215,6 +240,38 @@ def modelo_pela_api(modelo):
     nome = (modelo or "").strip()
     nome = APELIDOS_ANTHROPIC.get(nome.lower(), nome)
     return "anthropic", (nome if RE_MODELO_OLLAMA.match(nome) else "")
+
+
+RE_USO = re.compile(r"^(Current [^:\n]+):\s*(\d+(?:\.\d+)?)%\s*used(?:\s*·\s*(.*))?$", re.M)
+USO_TTL_S = 30
+_uso = {"t": 0.0, "doc": None}
+_uso_lock = threading.Lock()
+
+
+def ler_uso(claude, ttl=USO_TTL_S):
+    """% do plano do Claude Code pelo `/usage` do CLI: não chama o modelo, não
+    gasta token. Guarda por `ttl` segundos para vários clientes não subirem um
+    CLI cada."""
+    with _uso_lock:
+        if _uso["doc"] is not None and time.time() - _uso["t"] < ttl:
+            return dict(_uso["doc"], cache=True)
+        p = subprocess.run(
+            [claude, "-p", "/usage", "--output-format", "json", "--no-session-persistence",
+             "--strict-mcp-config", "--setting-sources", "", "--tools", ""],
+            capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
+        try:
+            texto = str(json.loads(p.stdout).get("result") or "")
+        except ValueError:
+            raise RuntimeError(f"/usage não devolveu JSON (saída {p.returncode}): {(p.stderr or p.stdout)[-300:]}")
+        janelas = [{"nome": m.group(1).strip(), "percentual": float(m.group(2)),
+                    "detalhe": (m.group(3) or "").strip()} for m in RE_USO.finditer(texto)]
+        if not janelas:
+            raise RuntimeError(f"/usage sem percentual reconhecível: {texto[:300]}")
+        principal = next((j for j in janelas if "all models" in j["nome"].lower()), janelas[0])
+        doc = {"percentual": principal["percentual"], "janela": principal["nome"],
+               "janelas": janelas, "lido_em": int(time.time())}
+        _uso.update(t=time.time(), doc=doc)
+        return dict(doc, cache=False)
 
 
 def chaves_do_ambiente():
@@ -260,7 +317,13 @@ class Resultado:
         self.conversa_id = ""
         self.tokens_in = 0
         self.tokens_out = 0
+        # parte de tokens_in que o provedor serviu do cache de prompt (0 = nenhum
+        # ou o provedor não informa); vai ao cliente em usage.prompt_tokens_details
+        self.tokens_cache = 0
         self.limite_turnos = False
+        # function-calling nativo (APIs compatíveis com a OpenAI): os tool_calls
+        # que a API devolveu, já no formato que o cliente espera
+        self.tool_calls = None
 
 
 class Progresso:
@@ -957,7 +1020,7 @@ class Ponte:
 
     def chamar(self, sistema, prompt, *, modelo="", permissao="", turnos=0,
                negadas=None, ferramentas="", timeout=0, esforco="", vivo=None, blocos=None, progresso=None,
-               max_tokens=0, api=None, sem_ferramentas=False):
+               max_tokens=0, api=None, sem_ferramentas=False, nativo=None, cache_key=""):
         cfg = self.cfg
         permissao = permissao or cfg.permissao
         turnos = turnos or cfg.turnos
@@ -998,6 +1061,23 @@ class Ponte:
             # Sem ele, cada modelo usa o seu padrão.
             esforco = (esforco or "").strip()
             validos = ESFORCOS_NOTHOLY
+        elif api == "nvidia":
+            # Cada modelo da NVIDIA tem os seus níveis (ou nenhum): o padrão do
+            # servidor não vai, e o do pedido segue como veio — quem valida é a API.
+            esforco = (esforco or "").strip()
+            validos = (esforco,) if esforco else ()
+        elif api == "colab":
+            # A API do notebook aceita apenas texto e desativa o raciocínio.
+            if blocos:
+                r = Resultado()
+                r.erro = "O Colab aceita apenas texto"
+                return r
+            esforco, validos = "", ()
+        elif api == "colibri":
+            # Modelo local: o esforço padrão do servidor (pensado para o Claude)
+            # não vai; só o do pedido, e só nos níveis que o coli serve conhece.
+            esforco = (esforco or "").strip()
+            validos = ESFORCOS_COLIBRI
         else:
             esforco = (esforco or cfg.esforco or "").strip()
             validos = ESFORCOS_CODEX if codex or api in ("openai", "openrouter") else ESFORCOS
@@ -1039,7 +1119,9 @@ class Ponte:
         imagens = []
         try:
             if api:
-                self.chamar_api(r, api, modelo, sistema, prompt, blocos, esforco, max_tokens, restante, vivo)
+                self.chamar_api(r, api, modelo, sistema, prompt, blocos, esforco, max_tokens, restante, vivo,
+                                nativo=nativo if api not in ("anthropic", "colab") else None,
+                                cache_key=cache_key)
                 r.dur_ms = int((time.time() - t0) * 1000)
                 return r
             if ollama:
@@ -1152,6 +1234,27 @@ class Ponte:
         modelos = d.get("models") if isinstance(d, dict) else None
         return [str(m.get("name")) for m in modelos or [] if isinstance(m, dict) and m.get("name")]
 
+    def modelos_colibri(self, timeout=1.5):
+        """Os ids que o `coli serve` local anuncia em /models; [] se ele não
+        estiver no ar. O endereço é o do operador (--colibri-url)."""
+        u = urllib.parse.urlsplit(getattr(self.cfg, "colibri_url", "") or PROVEDORES_API["colibri"]["url"])
+        chave = (getattr(self.cfg, "chaves", None) or {}).get("colibri") or ""
+        https = u.scheme == "https"
+        try:
+            classe = http.client.HTTPSConnection if https else http.client.HTTPConnection
+            conn = classe(u.hostname or "127.0.0.1", u.port or (443 if https else 80), timeout=timeout)
+            try:
+                conn.request("GET", u.path.rstrip("/") + "/models",
+                             headers={"Authorization": "Bearer " + chave} if chave else {})
+                resp = conn.getresponse()
+                d = json.loads(resp.read()) if resp.status == 200 else None
+            finally:
+                conn.close()
+        except (OSError, ValueError, http.client.HTTPException):
+            return []
+        dados = d.get("data") if isinstance(d, dict) else None
+        return [str(m.get("id")) for m in dados or [] if isinstance(m, dict) and m.get("id")]
+
     def chamar_ollama(self, r, modelo, sistema, prompt, blocos, timeout, vivo):
         """Uma pergunta ao /api/chat do Ollama, com o mesmo contrato do claude:
         prazo, e o cliente sumir encerra a geração (fechar a conexão faz o
@@ -1247,18 +1350,22 @@ class Ponte:
                      headers={"Content-Type": "application/json", **cabecalhos})
         return conn
 
-    def chamar_api(self, r, api, modelo, sistema, prompt, blocos, esforco, max_tokens, timeout, vivo):
+    def chamar_api(self, r, api, modelo, sistema, prompt, blocos, esforco, max_tokens, timeout, vivo,
+                   nativo=None, cache_key=""):
         """Uma pergunta à API HTTP do provedor, com a chave do operador. O
         mesmo contrato dos outros caminhos: prazo, e o cliente sumir fecha a
         conexão. Sem ferramenta nenhuma: o modelo só gera texto."""
         p = PROVEDORES_API[api]
         nome = p["nome"]
         chave = (getattr(self.cfg, "chaves", None) or {}).get(api) or ""
-        if not chave:
+        if not chave and not p.get("sem_chave"):
             r.erro = (f"falta a chave de API da {nome}: configure {p['env']} no alfred.conf "
                       "(ou no ambiente) e reinicie o alfred")
             return
         base = (getattr(self.cfg, f"{api}_url", "") or p["url"]).rstrip("/")
+        if api == "colab" and not url_colab_valida(base):
+            r.erro = "configure ALFRED_COLAB_URL com a URL HTTPS terminada em /v1"
+            return
         if api == "anthropic":
             # Os blocos de mídia já nascem no formato da Anthropic
             corpo = {"model": modelo, "max_tokens": max_tokens or self.cfg.max_tokens,
@@ -1277,20 +1384,37 @@ class Ponte:
                     {"type": "image_url", "image_url": {
                         "url": f"data:{b['source']['media_type']};base64,{b['source']['data']}"}}
                     for b in blocos if b.get("type") in ("text", "image")]
-            msgs = [{"role": "system", "content": sistema}] if sistema.strip() else []
-            msgs.append({"role": "user", "content": conteudo})
-            corpo = {"model": modelo, "messages": msgs}
+            if nativo:
+                # Function-calling nativo: a conversa vai como veio (tool_calls e
+                # mensagens role=tool inclusos) e as ferramentas vão no campo
+                # `tools`. O shim em texto não serve aqui: modelos como os da
+                # NotHoly emitem a chamada no formato nativo deles, e a API, sem
+                # `tools` no pedido, a descarta — a resposta chegava vazia.
+                msgs = nativo["mensagens"]
+                corpo = {"model": modelo, "messages": msgs, "tools": nativo["tools"]}
+                if nativo.get("tool_choice") is not None:
+                    corpo["tool_choice"] = nativo["tool_choice"]
+            else:
+                msgs = [{"role": "system", "content": sistema}] if sistema.strip() else []
+                msgs.append({"role": "user", "content": conteudo})
+                corpo = {"model": modelo, "messages": msgs}
             if max_tokens:
                 corpo["max_completion_tokens" if api == "openai" else "max_tokens"] = max_tokens
+            # Chave de cache do cliente (ex.: o sentinela manda o id da missão): só
+            # a OpenAI e o OpenRouter conhecem o campo — os outros podem recusar
+            # campo desconhecido. Isola o cache por chave; o prefixo continua sendo
+            # quem decide se há acerto.
+            if cache_key and api in ("openai", "openrouter"):
+                corpo["prompt_cache_key"] = cache_key
             if esforco:
                 # `max` e `ultra` são nomes daqui; nessas APIs o topo é `xhigh`
                 nivel = "xhigh" if esforco in ("max", "ultra") and api != "notholy" else esforco
-                if api in ("openai", "notholy"):
+                if api in ("openai", "notholy", "nvidia", "colibri"):
                     corpo["reasoning_effort"] = nivel
                 else:
                     corpo["reasoning"] = {"effort": nivel}
             url = base + "/chat/completions"
-            cabecalhos = {"Authorization": "Bearer " + chave}
+            cabecalhos = {"Authorization": "Bearer " + chave} if chave else {}
 
         dados = json.dumps(corpo).encode()
         codigo, bruto, morto, e = self.http_vigiado(
@@ -1302,7 +1426,7 @@ class Ponte:
         def limpo(texto):
             # Mensagem de erro de API às vezes devolve o que recebeu: a chave
             # não pode ir parar no log, na resposta nem no histórico
-            return str(texto).replace(chave, "***")
+            return str(texto).replace(chave, "***") if chave else str(texto)
 
         if e is not None:
             r.erro = limpo(f"{nome}: não consegui falar com {base} ({type(e).__name__}: {e})")
@@ -1328,6 +1452,7 @@ class Ponte:
                            + int(uso.get("cache_read_input_tokens") or 0)
                            + int(uso.get("cache_creation_input_tokens") or 0))
             r.tokens_out = int(uso.get("output_tokens") or 0)
+            r.tokens_cache = int(uso.get("cache_read_input_tokens") or 0)
             r.sessao = str(doc.get("id") or "")
             parada = doc.get("stop_reason")
             if parada == "refusal":
@@ -1340,6 +1465,9 @@ class Ponte:
         else:
             r.tokens_in = int(uso.get("prompt_tokens") or 0)
             r.tokens_out = int(uso.get("completion_tokens") or 0)
+            detalhe = uso.get("prompt_tokens_details")
+            if isinstance(detalhe, dict):
+                r.tokens_cache = int(detalhe.get("cached_tokens") or 0)
             # O OpenRouter informa o custo em dólar da chamada; a OpenAI, não
             if isinstance(uso.get("cost"), (int, float)):
                 r.custo = float(uso["cost"])
@@ -1352,6 +1480,12 @@ class Ponte:
                 return
             texto = texto_de(mensagem.get("content"))
             cortada = escolha.get("finish_reason") == "length"
+            chamadas = mensagem.get("tool_calls") if nativo else None
+            if isinstance(chamadas, list) and chamadas:
+                r.tool_calls = chamadas
+                r.limite_turnos = cortada
+                r.ok, r.texto = True, texto
+                return
         r.limite_turnos = cortada
         if not texto.strip():
             r.erro = (f"{nome}: a resposta bateu no teto de tokens antes de sair qualquer texto "
@@ -1702,6 +1836,14 @@ class Handler(BaseHTTPRequestHandler):
                               "quadros_video": self.cfg.quadros_video, "max_corpo_mb": self.cfg.max_corpo_mb},
                 })
             return
+        if rota == "/v1/usage":
+            if not self.autorizado():
+                return
+            try:
+                self.responder(200, ler_uso(self.cfg.claude))
+            except (OSError, subprocess.TimeoutExpired, RuntimeError) as e:
+                self.erro(502, f"não consegui ler o uso do plano: {e}", tipo="usage_error")
+            return
         if rota == "/v1/models":
             agora = int(time.time())
             self.responder(200, {"object": "list", "data": [
@@ -1710,7 +1852,11 @@ class Handler(BaseHTTPRequestHandler):
             ] + [{"id": m, "object": "model", "created": agora, "owned_by": "codex"}
                  for m in self.ponte.modelos_codex()]
               + [{"id": PREFIXO_OLLAMA + m, "object": "model", "created": agora, "owned_by": "ollama"}
-                 for m in self.ponte.modelos_ollama()]})
+                 for m in self.ponte.modelos_ollama()]
+              + [{"id": "colibri:" + m, "object": "model", "created": agora, "owned_by": "colibri"}
+                 for m in self.ponte.modelos_colibri()]
+              + ([{"id": "colab:qwen3-14b", "object": "model", "created": agora, "owned_by": "colab"}]
+                 if url_colab_valida(self.cfg.colab_url) and self.cfg.chaves.get("colab") else [])})
             return
         if rota.startswith("/jobs/") or rota.startswith("/v1/jobs/"):
             self.job(rota.rsplit("/", 1)[-1])
@@ -1718,7 +1864,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.rotas_historico("GET", rota, urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)):
             return
         self.erro(404, f"rota {rota} não existe (tente /v1/chat/completions, /run, /jobs/<id>, "
-                       "/v1/conversas, /v1/historico, /v1/exportar, /healthz)")
+                       "/v1/usage, /v1/conversas, /v1/historico, /v1/exportar, /healthz)")
 
     def do_DELETE(self):
         if not self.autorizado():
@@ -1807,6 +1953,9 @@ class Handler(BaseHTTPRequestHandler):
                        permissao="default" if self.shim else str(req.get("permission_mode") or ""),
                        esforco=esforco_de(req), blocos=blocos, max_tokens=max_tokens_de(req),
                        api=api_de(req),
+                       nativo=({"mensagens": mensagens_nativas(antigas + msgs), "tools": req["tools"],
+                                "tool_choice": req.get("tool_choice")} if self.shim else None),
+                       cache_key=str(req.get("prompt_cache_key") or "")[:128],
                        progresso_rotulo=str(req.get("progresso_rotulo") or "")[:40],
                        registro=self.registro(
                            "/v1/chat/completions", req, cid, separar(msgs)[0],
@@ -2004,13 +2153,22 @@ class Handler(BaseHTTPRequestHandler):
         # Modo function-calling: se o modelo pediu ferramenta(s) no protocolo do
         # shim, a resposta sai como tool_calls (content nulo, finish_reason
         # tool_calls) para o cliente executar e devolver o resultado.
-        chamadas = extrair_tool_calls(r.texto) if self.shim else None
+        chamadas = (r.tool_calls or extrair_tool_calls(r.texto)) if self.shim else None
         if chamadas:
-            mensagem = {"role": "assistant", "content": None, "tool_calls": chamadas}
+            mensagem = {"role": "assistant", "content": (r.texto or None) if r.tool_calls else None,
+                        "tool_calls": chamadas}
             fim = "tool_calls"
         else:
             mensagem = {"role": "assistant", "content": r.texto}
             fim = "length" if r.limite_turnos else "stop"
+        uso = {
+            "prompt_tokens": r.tokens_in,
+            "completion_tokens": r.tokens_out,
+            "total_tokens": r.tokens_in + r.tokens_out,
+        }
+        # Só quando houve acerto de cache: sem ele a resposta fica como sempre foi
+        if r.tokens_cache:
+            uso["prompt_tokens_details"] = {"cached_tokens": r.tokens_cache}
         return 200, {
             "id": "chatcmpl-" + uuid.uuid4().hex[:24],
             "object": "chat.completion",
@@ -2021,11 +2179,7 @@ class Handler(BaseHTTPRequestHandler):
                 "message": mensagem,
                 "finish_reason": fim,
             }],
-            "usage": {
-                "prompt_tokens": r.tokens_in,
-                "completion_tokens": r.tokens_out,
-                "total_tokens": r.tokens_in + r.tokens_out,
-            },
+            "usage": uso,
             "alfred": {"dur_ms": r.dur_ms, "custo_usd": r.custo,
                        "turnos": r.turnos, "sessao": r.sessao, "provedor": r.provedor,
                        "chamada_id": r.chamada_id, "conversa_id": r.conversa_id or None},
@@ -2327,6 +2481,24 @@ def separar_com_ferramentas(msgs):
     return "\n\n".join(sistema), "\n\n".join(conversa)
 
 
+def mensagens_nativas(msgs):
+    """A conversa no formato OpenAI para mandar como está a uma API compatível,
+    no function-calling nativo: só os campos que a API entende (role, content,
+    tool_calls, tool_call_id, name), sem o que for do alfred."""
+    saida = []
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        n = {k: m[k] for k in ("role", "content", "tool_calls", "tool_call_id", "name") if k in m}
+        n["role"] = str(n.get("role") or "user")
+        if n["role"] == "developer":
+            n["role"] = "system"
+        if "content" not in n:
+            n["content"] = None if n.get("tool_calls") else ""
+        saida.append(n)
+    return saida
+
+
 def extrair_tool_calls(texto):
     """Lê a resposta do modelo; se ela pede ferramenta(s) no protocolo do shim,
     devolve a lista no formato OpenAI (tool_calls). Senão, None — e a resposta
@@ -2409,6 +2581,7 @@ def flags(argv=None):
   alfred.py -m gpt-6.2-sol -e high               # padrão no Codex (GPT-6.2-Sol)
   alfred.py -m openrouter:meta/llama-4           # padrão pela chave do OpenRouter (ALFRED_OPENROUTER_KEY)
   alfred.py -m notholy:notholy-wisp              # padrão pela chave da NotHoly (ALFRED_NOTHOLY_KEY)
+  alfred.py -m nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b  # pela chave da NVIDIA (ALFRED_NVIDIA_KEY)
   alfred.py --addr 127.0.0.1:8765,172.31.87.1:8765  # também na rede Docker do Treino IA
   alfred.py --ferramentas Read,Grep --turnos 4   # deixa o Claude ler arquivos
   curl -s localhost:8765/healthz  # está no ar?
